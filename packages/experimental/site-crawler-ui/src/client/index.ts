@@ -14,6 +14,8 @@ import { subscribeCrawlerPage } from './navigation.ts'
 import { siteCrawlerRemote } from './remote.ts'
 import ReferenceApp from './reference/App.tsx'
 
+export { siteCrawlerRemote } from './remote.ts'
+
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap { siteCrawler: SiteCrawlerLocaleKey }
 }
