@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
-import SiteCrawlerRemote from '../lib/index.js'
+import SiteCrawlerRemote from '@deepseek-ai/dsh-experimental-site-crawler-remote'
 
 describe('SiteCrawlerRemote', () => {
   it('publishes the complete transformed method set', () => {

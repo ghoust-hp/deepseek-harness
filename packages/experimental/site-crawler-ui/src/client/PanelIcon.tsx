@@ -21,7 +21,7 @@ const ITEMS: readonly { readonly id: CrawlerPageId; readonly label: string; read
 
 /** Site-crawler glyph and its inline second-level navigation. */
 export function PanelIcon({ size = 18, active = false }: { readonly size?: number; readonly active?: boolean }) {
-  const icon = useRef<SVGSVGElement>(null)
+  const icon = useRef<SVGSVGElement | null>(null)
   const [entry, setEntry] = useState<HTMLElement | null>(null)
   const [open, setOpen] = useState(active)
   const page = useCrawlerPage()

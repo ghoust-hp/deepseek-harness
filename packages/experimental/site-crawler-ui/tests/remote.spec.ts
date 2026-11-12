@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { siteCrawlerRemote } from '../src/client/remote.ts'
+import { siteCrawlerRemote } from '@deepseek-ai/dsh-experimental-site-crawler-ui/client'
 
 describe('siteCrawlerRemote contribution', () => {
   it('mounts every Host endpoint with exact named parameters', () => {

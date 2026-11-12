@@ -14,7 +14,10 @@ export interface SiteCrawlerPageProps extends PropsLocale<'siteCrawler'> {
   readonly crawler: SiteCrawlerRemoteClient
 }
 
-const EMPTY: SiteCrawlerSnapshot = { sites: [], rules: [], ruleRevisions: [], tasks: [], resources: [], articles: [] }
+const EMPTY: SiteCrawlerSnapshot = {
+  sites: [], rules: [], ruleRevisions: [], tasks: [], resources: [], articles: [],
+  syncTargets: [], fieldMappings: [], syncRuns: [],
+}
 const DEFAULT_RULE = JSON.stringify({
   version: 1,
   mode: 'auto',

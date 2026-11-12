@@ -42,6 +42,7 @@ function fixture(): { repository: SiteCrawlerRepository; tables: RepositoryTable
   const tables: RepositoryTables = {
     sites: new MemoryTable(), rules: new MemoryTable(), ruleRevisions: new MemoryTable(), tasks: new MemoryTable(),
     taskRuns: new MemoryTable(), crawlRequests: new MemoryTable(), resources: new MemoryTable(), articles: new MemoryTable(),
+    syncTargets: new MemoryTable(), fieldMappings: new MemoryTable(), syncRuns: new MemoryTable(),
   }
   return { repository: new SiteCrawlerRepository(tables), tables }
 }
@@ -130,7 +131,7 @@ describe('SiteCrawlerRepository', () => {
 
   it('deduplicates collected detail records by site and detail URL', async () => {
     const { repository } = fixture()
-    const article = { id: ArticleId('article_1'), taskId: TaskId('task_1'), runId: null, siteId: site().id, sourceUrl: 'https://downloads.example/app/1', title: 'One', fields: { title: 'One' }, createdAt: '2026-11-04T00:00:00.000Z' }
+    const article = { id: ArticleId('article_1'), taskId: TaskId('task_1'), runId: null, siteId: site().id, sourceUrl: 'https://downloads.example/app/1', title: 'One', fields: { title: 'One' }, rewriteStatus: 'raw' as const, rewrittenContent: '', rewritePrompt: '', createdAt: '2026-11-04T00:00:00.000Z' }
     await repository.saveArticle(article)
     await repository.saveArticle({ ...article, id: ArticleId('article_2'), title: 'Duplicate' })
     expect(repository.listArticles()).toEqual([article])
@@ -139,7 +140,7 @@ describe('SiteCrawlerRepository', () => {
 
   it('paginates, searches, and bulk deletes collected articles', async () => {
     const { repository } = fixture()
-    const first = { id: ArticleId('article_1'), taskId: TaskId('task_1'), runId: null, siteId: site().id, sourceUrl: 'https://downloads.example/app/1', title: 'First', fields: { apkpgname: 'com.example.first' }, createdAt: '2026-11-04T00:00:00.000Z' }
+    const first = { id: ArticleId('article_1'), taskId: TaskId('task_1'), runId: null, siteId: site().id, sourceUrl: 'https://downloads.example/app/1', title: 'First', fields: { apkpgname: 'com.example.first' }, rewriteStatus: 'raw' as const, rewrittenContent: '', rewritePrompt: '', createdAt: '2026-11-04T00:00:00.000Z' }
     const second = { ...first, id: ArticleId('article_2'), sourceUrl: 'https://downloads.example/app/2', title: 'Second', fields: { product: 'Acme' }, createdAt: '2026-11-05T00:00:00.000Z' }
     await repository.saveArticle(first)
     await repository.saveArticle(second)
@@ -159,7 +160,7 @@ describe('SiteCrawlerRepository', () => {
     const sourceUrl = 'https://downloads.example/app/legacy'
     await tables.taskRuns.put(runId, { id: runId, taskId, attempt: 1, status: 'completed', startedAt: timestamp, finishedAt: timestamp, failure: null })
     await tables.resources.put(ResourceId('resource_legacy'), { id: ResourceId('resource_legacy'), runId, siteId: site().id, kind: 'image', sourceUrl: 'https://downloads.example/image.png', detailUrl: sourceUrl, relativePath: 'pics/image.png', storageRoot: '/tmp', sizeBytes: 1, sha256: 'a'.repeat(64), createdAt: timestamp })
-    const article = { id: ArticleId('article_legacy'), taskId: null, runId: null, siteId: site().id, sourceUrl, title: 'Legacy', fields: { title: 'Legacy' }, createdAt: timestamp }
+    const article = { id: ArticleId('article_legacy'), taskId: null, runId: null, siteId: site().id, sourceUrl, title: 'Legacy', fields: { title: 'Legacy' }, rewriteStatus: 'raw' as const, rewrittenContent: '', rewritePrompt: '', createdAt: timestamp }
     await repository.saveArticle(article)
     expect(repository.listTaskArticlesPage(taskId, 1, 10)).toMatchObject({ items: [article], total: 1 })
   })
