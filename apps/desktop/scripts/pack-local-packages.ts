@@ -9,6 +9,18 @@ import {
 } from '../../../scripts/client-build-environment.ts'
 import { releaseFamily } from '../../../scripts/release/families.ts'
 import { packFamilyMembers, parsePackConcurrency } from '../../../scripts/release/pack.ts'
+import { pnpmInvocation } from '../../../scripts/pnpm-invocation.ts'
+import { runConcurrent } from '../../../scripts/release/process.ts'
+
+const LOCAL_DESKTOP_PACKAGE_DIRECTORIES = [
+  'packages/experimental/site-crawler-contract',
+  'packages/experimental/site-crawler-engine-crawlee',
+  'packages/experimental/site-crawler-host',
+  'packages/experimental/site-crawler-remote',
+  'packages/experimental/site-crawler-tools',
+  'packages/experimental/site-crawler-ui',
+  'packages/experimental/site-crawler-bundle',
+] as const
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
@@ -22,7 +34,13 @@ async function main(): Promise<void> {
   readClientBuildRecord(root, environment)
   const destination = resolve(root, values.out)
   const packed = await packFamilyMembers(root, releaseFamily('dsh'), destination, concurrency)
-  console.log(`desktop local pack: ${String(packed.length)} tarball(s) in ${destination}`)
+  for (const directory of LOCAL_DESKTOP_PACKAGE_DIRECTORIES) {
+    const invocation = pnpmInvocation(['--dir', directory, 'pack', '--pack-destination', destination])
+    await runConcurrent(invocation.command, invocation.args)
+  }
+  console.log(
+    `desktop local pack: ${String(packed.length + LOCAL_DESKTOP_PACKAGE_DIRECTORIES.length)} tarball(s) in ${destination}`,
+  )
 }
 
 await main()
