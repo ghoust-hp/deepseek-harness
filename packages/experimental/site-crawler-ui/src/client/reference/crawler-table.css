@@ -1,0 +1,47 @@
+.crawler-table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: scroll;
+  padding-bottom: 4px;
+  scrollbar-color: #c9cdd4 #f3f4f6;
+  scrollbar-width: auto;
+}
+
+.crawler-table-scroll::-webkit-scrollbar {
+  height: 12px;
+}
+
+.crawler-table-scroll::-webkit-scrollbar-track {
+  background: #f3f4f6;
+  border-radius: 8px;
+}
+
+.crawler-table-scroll::-webkit-scrollbar-thumb {
+  background: #c9cdd4;
+  border: 3px solid #f3f4f6;
+  border-radius: 8px;
+}
+
+.crawler-data-table {
+  width: max-content;
+  min-width: 100%;
+}
+
+.crawler-table-select {
+  position: sticky;
+  left: 0;
+  z-index: 10;
+  box-shadow: 1px 0 0 #ebedf0;
+}
+
+.crawler-table-actions {
+  position: sticky;
+  right: 0;
+  z-index: 10;
+  box-shadow: -8px 0 18px rgb(31 35 41 / 8%);
+}
+
+thead .crawler-table-select,
+thead .crawler-table-actions {
+  z-index: 20;
+}

@@ -1,0 +1,34 @@
+- id: storage-domain
+  config:
+    backend: json
+    routes:
+      site_crawler: sqlite
+
+- insert:
+    - id: site-crawler-storage-sqlite
+      name: '@deepseek-ai/dsh-storage-sqlite'
+      config:
+        path: !!js dshHomePath('site-crawler/site-crawler.db')
+        journalMode: wal
+
+    - id: site-crawler-engine
+      name: '@deepseek-ai/dsh-experimental-site-crawler-engine-crawlee'
+      config:
+        assetRoot: !!js dshHomePath('site-crawler/assets')
+        maxRequestsPerMinute: 30
+        maxRequestRetries: 2
+        navigationTimeoutSeconds: 30
+        maxHtmlBytes: 5242880
+        maxDownloadBytes: 536870912
+
+    - id: site-crawler-host
+      name: '@deepseek-ai/dsh-experimental-site-crawler-host'
+
+    - id: site-crawler-remote
+      name: '@deepseek-ai/dsh-experimental-site-crawler-remote'
+
+    - id: site-crawler-tools
+      name: '@deepseek-ai/dsh-experimental-site-crawler-tools'
+
+    - id: site-crawler-ui
+      name: '@deepseek-ai/dsh-experimental-site-crawler-ui'

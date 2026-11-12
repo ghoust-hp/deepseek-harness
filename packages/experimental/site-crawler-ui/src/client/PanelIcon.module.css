@@ -1,0 +1,157 @@
+.entry {
+  border-radius: 10px;
+}
+
+.entryOpen {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  background: color-mix(in srgb, var(--dsw-alias-interactive-bg-hover) 48%, transparent);
+}
+
+.entryOpen > * {
+  min-width: 0;
+  grid-column: 1;
+}
+
+/* The host can reuse the panel row while replacing this icon component. Drive
+   the expanded layout from the mounted submenu so an older cleanup cannot
+   return the live row to the host's horizontal flex layout. */
+:global(nav) > :global(div):has(> .submenu) {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  background: color-mix(in srgb, var(--dsw-alias-interactive-bg-hover) 48%, transparent);
+}
+
+:global(nav) > :global(div):has(> .submenu) > * {
+  min-width: 0;
+  grid-column: 1;
+}
+
+.trigger {
+  width: 100%;
+  border-radius: 9px;
+}
+
+.trigger::after {
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  content: '';
+  opacity: .55;
+  transform: rotate(45deg) translate(-1px, 1px);
+  transition: transform 160ms ease, opacity 160ms ease;
+}
+
+.trigger[aria-expanded='true']::after {
+  opacity: .85;
+  transform: rotate(225deg) translate(-1px, 1px);
+}
+
+.submenu {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: auto;
+  min-width: 0;
+  margin: 2px 6px 7px 17px;
+  padding: 3px 0 2px 13px;
+}
+
+.submenu::before {
+  position: absolute;
+  top: 5px;
+  bottom: 4px;
+  left: 0;
+  width: 1px;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l2);
+  content: '';
+}
+
+.submenuButton {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.submenuButtonSeparated {
+  margin-top: 6px;
+}
+
+.submenuButtonSeparated::after {
+  position: absolute;
+  top: -5px;
+  right: 7px;
+  left: 7px;
+  height: 1px;
+  background: var(--dsw-alias-border-l3);
+  content: '';
+}
+
+.submenuIcon {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  opacity: .76;
+}
+
+.submenuButtonActive {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 10%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.submenuButtonActive::before {
+  position: absolute;
+  top: 9px;
+  bottom: 9px;
+  left: -14px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-primary, #4d6bfe);
+  content: '';
+}
+
+.submenuButtonActive .submenuIcon {
+  color: var(--dsw-alias-state-business-primary, #4d6bfe);
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .submenuButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .trigger:hover::after {
+    opacity: .9;
+  }
+}
+
+.submenuButton:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
+@media (pointer: coarse) {
+  .submenuButton {
+    min-height: 40px;
+  }
+}

@@ -1,0 +1,640 @@
+// @ts-nocheck — preserved verbatim from the user-supplied Figma export.
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { ArticleId, FieldMappingId, RuleId, RuleRevisionId, SiteId, SyncTargetId, TaskId, SITE_CRAWLER_CONTRACT_VERSION, type ArticleRecord, type FieldMappingRecord, type MysqlColumn, type ResourceRecord, type RuleRecord, type RuleRevisionRecord, type SiteRecord, type SyncRunRecord, type SyncTargetRecord, type SyncTargetSummary, type TaskRecord } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import type { SiteCrawlerRemoteClient } from '../remote.ts'
+
+export type WmPos = 'tl' | 'tc' | 'tr' | 'ml' | 'mc' | 'mr' | 'bl' | 'bc' | 'br'
+export const WM_LABEL: Record<WmPos, string> = {
+  tl: '左上', tc: '上中', tr: '右上', ml: '左中', mc: '居中', mr: '右中', bl: '左下', bc: '下中', br: '右下',
+}
+
+export type Site = { id: string; revision: number; name: string; url: string; note: string; enabled: boolean; watermark?: string; watermarkName?: string; wmPos: WmPos; createdAt: string; updatedAt: string }
+
+export type DetailField = { key: string; label: string; selector: string; multiple: boolean }
+export type ListSource = {
+  type: 'api' | 'click'
+  url: string
+  titleRule: string
+  detailUrlRule: string
+}
+export type ListRule = {
+  id: string; siteId: string; type: 'list'; name: string
+  source: ListSource
+  tested: boolean; updatedAt: string; code?: string
+}
+export type DetailRule = {
+  id: string; siteId: string; type: 'detail'; name: string; sampleUrl: string; fields: DetailField[]; tested: boolean; updatedAt: string; code?: string
+}
+export type Rule = ListRule | DetailRule
+
+export type TaskStatus = 'pending' | 'running' | 'paused' | 'failed' | 'done'
+export type Task = {
+  id: string; revision: number; name: string; siteId: string; startPage: number; endPage: number; watermark: boolean
+  storageRoot: string
+  listRuleId: string; detailRuleId: string; status: TaskStatus; collected: number; total: number; retries: number
+  error?: string; createdAt: string
+}
+
+export type Resource = { id: string; siteId: string; taskId?: string; kind: 'image' | 'apk' | 'json'; name: string; size: string; path: string; url?: string; detailUrl?: string; watermarked: boolean; time: string }
+export type Article = { id: string; siteId: string; title: string; version: string; sourceUrl: string; fields: Readonly<Record<string, string | readonly string[]>>; rewritten?: string; status: 'raw' | 'rewriting' | 'done'; score?: number; promptVersion?: string; time: string }
+export type PromptVersion = { id: string; name: string; content: string; note: string; createdAt: string }
+export type Proxy = { id: string; protocol: 'HTTP' | 'HTTPS' | 'SOCKS5'; host: string; port: string; user: string; enabled: boolean; status: 'ok' | 'fail' | 'unknown' | 'testing'; latency?: number }
+
+let seq = 100
+export const uid = (p = 'id') => `${p}_${++seq}`
+export const now = () => {
+  const d = new Date()
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+export const wmSvg = (text: string) =>
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><rect width="200" height="60" rx="10" fill="#1f2329" fill-opacity="0.72"/><text x="100" y="38" font-family="Arial" font-size="22" font-weight="700" fill="#fff" text-anchor="middle">${text}</text></svg>`,
+  )
+
+export const IMG = [
+  'https://images.unsplash.com/photo-1542751371-adc38448a05e?w=800&q=70',
+  'https://images.unsplash.com/photo-1511512578047-dfb367046420?w=800&q=70',
+  'https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=800&q=70',
+  'https://images.unsplash.com/photo-1538481199705-c710c4e965fc?w=800&q=70',
+]
+
+export const FIXED_DETAIL_FIELD_META = [
+  ['title', 'SEO 标题'], ['seokeyword', 'SEO 关键字'], ['apptitle', '软件标题'], ['thumb', '缩略图地址'],
+  ['keywords', '关键词'], ['contenturl', '原始地址'], ['apkname', '软件名称'], ['apkpgname', '包名'],
+  ['md5value', '软件 MD5'], ['product', '厂商'], ['version', '版本号'], ['filesize', '大小'],
+  ['byteType', '大小类别'], ['bah', '备案号'], ['catType', '类别'], ['photos', '介绍组图'], ['content', '采集内容'],
+] as const
+
+export const DEFAULT_DETAIL_FIELDS: DetailField[] = FIXED_DETAIL_FIELD_META.map(([key, label]) => ({
+  key, label, selector: key, multiple: false,
+}))
+
+const seedSites: Site[] = [
+  { id: 's1', name: 'APKPure', url: 'https://apkpure.com', note: '主力游戏源，XAPK 较多', watermark: wmSvg('SOFT.CN'), watermarkName: 'soft-logo.png', wmPos: 'br', createdAt: '2025-05-02 10:12' },
+  { id: 's2', name: 'Uptodown', url: 'https://uptodown.com', note: '工具类 APK，多语言', watermark: wmSvg('SOFT.CN'), watermarkName: 'soft-logo.png', wmPos: 'tr', createdAt: '2025-05-06 14:30' },
+  { id: 's3', name: '豌豆荚', url: 'https://www.wandoujia.com', note: '需控制频率，易 429', wmPos: 'br', createdAt: '2025-05-10 09:01' },
+]
+
+const seedRules: Rule[] = [
+  { id: 'r1', siteId: 's1', type: 'list', name: 'APKPure 游戏列表', source: { type: 'click', url: 'https://apkpure.com/game?page={page}', titleRule: '.p1::text', detailUrlRule: 'a.dd::attr(href)' }, tested: true, updatedAt: '2025-05-20 11:20' },
+  { id: 'r2', siteId: 's1', type: 'detail', name: 'APKPure 详情页', sampleUrl: 'https://apkpure.com/pubg-mobile/com.tencent.ig', fields: DEFAULT_DETAIL_FIELDS, tested: true, updatedAt: '2025-05-20 11:26' },
+  { id: 'r3', siteId: 's2', type: 'list', name: 'Uptodown 工具列表', source: { type: 'click', url: 'https://uptodown.com/android/tools/{page}', titleRule: '.name::text', detailUrlRule: 'a::attr(href)' }, tested: true, updatedAt: '2025-05-21 16:02' },
+  { id: 'r4', siteId: 's2', type: 'detail', name: 'Uptodown 详情页', sampleUrl: 'https://telegram.en.uptodown.com/android', fields: DEFAULT_DETAIL_FIELDS.map((f) => ({ ...f })), tested: false, updatedAt: '2025-05-21 16:10' },
+]
+
+const seedTasks: Task[] = [
+  { id: 't1', name: 'APKPure 游戏 1-20 页', siteId: 's1', entryUrl: 'https://apkpure.com/game', startPage: 1, endPage: 20, watermark: true, listRuleId: 'r1', detailRuleId: 'r2', status: 'running', collected: 212, total: 480, retries: 0, createdAt: '2025-05-22 09:00' },
+  { id: 't2', name: 'Uptodown 工具 1-5 页', siteId: 's2', entryUrl: 'https://uptodown.com/android/tools', startPage: 1, endPage: 5, watermark: true, listRuleId: 'r3', detailRuleId: 'r4', status: 'failed', collected: 31, total: 120, retries: 1, error: '详情页 403 Forbidden：代理 IP 被封禁', createdAt: '2025-05-22 08:20' },
+  { id: 't3', name: 'APKPure 游戏 21-30 页', siteId: 's1', entryUrl: 'https://apkpure.com/game', startPage: 21, endPage: 30, watermark: false, listRuleId: 'r1', detailRuleId: 'r2', status: 'done', collected: 240, total: 240, retries: 0, createdAt: '2025-05-21 22:00' },
+]
+
+const APPS = [
+  { t: 'PUBG MOBILE', v: '3.4.0', d: 'PUBG MOBILE is the original battle royale game on mobile. 100 players parachute onto a remote 8x8 km island for a winner-takes-all showdown. Players have to locate and scavenge their own weapons, vehicles and supplies. Download PUBG MOBILE APK now from APKPure!' },
+  { t: 'Telegram', v: '11.2.1', d: 'Telegram is a messaging app with a focus on speed and security. It is super-fast, simple and free. You can use Telegram on all your devices at the same time — your messages sync seamlessly across any number of your phones, tablets or computers.' },
+  { t: 'CapCut', v: '12.8.0', d: 'CapCut is a free all-in-one video editing app that helps you create incredible videos. Besides basic video editing functions, CapCut offers advanced features including keyframe animation, smooth slow-motion, chroma key and stabilization.' },
+  { t: 'Genshin Impact', v: '5.1.0', d: 'Step into Teyvat, a vast world teeming with life and flowing with elemental energy. You and your sibling arrived here from another world. Separated by an unknown god, stripped of your powers, you embark on a journey to find answers.' },
+  { t: 'WPS Office', v: '18.5.2', d: 'WPS Office is the smallest size office suite for Android devices. It is free and fully compatible with Microsoft Word, Excel, PowerPoint, Google Doc and Adobe PDF format. Download from APKPure now.' },
+]
+
+const slug = (s: string) => s.toLowerCase().replace(/\s+/g, '-')
+
+export function rewriteText(title: string, version: string) {
+  return `《${title}》是一款口碑与人气兼具的热门应用，凭借流畅的操作体验和持续的内容更新，积累了大量忠实用户。\n\n本次更新至 ${version} 版本，进一步优化了性能表现与兼容性，修复了已知问题，整体运行更加稳定。无论是新用户还是老玩家，都能快速上手并获得良好的使用体验。\n\n本站提供 ${title} 最新安卓版安装包，已通过安全检测，无捆绑、无广告插件，支持高速下载。`
+}
+
+const seedArticles: Article[] = APPS.map((a, i) => ({
+  id: `a${i}`, siteId: i === 1 ? 's2' : 's1', title: a.t, version: a.v,
+  sourceUrl: `https://apkpure.com/${slug(a.t)}`, fields: { content: a.d },
+  status: i === 1 ? 'done' : 'raw',
+  ...(i === 1 ? { rewritten: rewriteText(a.t, a.v), score: 91, promptVersion: 'v2.0' } : {}),
+  time: '2025-05-22 09:1' + i,
+}))
+
+const seedResources: Resource[] = APPS.slice(0, 4).flatMap((a, i) => [
+  { id: `ri${i}`, siteId: 's1', taskId: 't3', kind: 'image' as const, name: 'icon_512.webp', size: '42 KB', path: `/data/crawler/apkpure/${slug(a.t)}/icon_512.webp`, url: IMG[i], watermarked: false, time: '2025-05-22 08:4' + i },
+  { id: `rs${i}`, siteId: 's1', taskId: 't3', kind: 'image' as const, name: 'screenshot_01.webp', size: '268 KB', path: `/data/crawler/apkpure/${slug(a.t)}/screenshot_01.webp`, url: IMG[(i + 1) % 4], watermarked: true, time: '2025-05-22 08:4' + i },
+  { id: `ra${i}`, siteId: 's1', taskId: 't3', kind: 'apk' as const, name: `${slug(a.t)}_${a.v}.apk`, size: ['1.21 GB', '68.4 MB', '212 MB', '398 MB'][i], path: `/data/crawler/apkpure/${slug(a.t)}/${slug(a.t)}_${a.v}.apk`, watermarked: false, time: '2025-05-22 08:4' + i },
+  { id: `rj${i}`, siteId: 's1', taskId: 't3', kind: 'json' as const, name: 'detail.json', size: '6 KB', path: `/data/crawler/apkpure/${slug(a.t)}/detail.json`, watermarked: false, time: '2025-05-22 08:4' + i },
+])
+
+const seedPrompts: PromptVersion[] = [
+  { id: 'p1', name: '简体中文改写', content: '请将以下软件介绍改写为简体中文，保持原意，去掉来源站点名称。\n\n{content}', note: '基础改写', createdAt: '2025-04-28 10:00' },
+  { id: 'p2', name: 'SEO 内容改写', content: '你是一名资深的软件下载站编辑。请改写以下原始内容，保持核心信息准确，并删除来源站名、外链和广告用语。\n\n{content}', note: '适用于 SEO 内容', createdAt: '2025-05-08 15:20' },
+  { id: 'p3', name: '下载站标准仿写', content: '你是一名资深的软件下载站编辑，请根据以下原始内容撰写原创介绍。要求使用简体中文、结构清晰，不得编造原文没有的功能。\n\n{content}', note: '当前默认提示词', createdAt: '2025-05-18 11:45' },
+]
+
+const seedProxies: Proxy[] = [
+  { id: 'x1', protocol: 'HTTP', host: '103.152.112.14', port: '8080', user: 'crawler', enabled: true, status: 'ok', latency: 128 },
+  { id: 'x2', protocol: 'SOCKS5', host: '45.77.21.198', port: '1080', user: '', enabled: true, status: 'ok', latency: 212 },
+  { id: 'x3', protocol: 'HTTPS', host: '182.92.66.3', port: '3128', user: 'crawler', enabled: false, status: 'fail' },
+]
+
+function displayTime(value: string): string {
+  return new Date(value).toLocaleString('zh-CN', { hour12: false }).replaceAll('/', '-').slice(0, 16)
+}
+
+function articleFromRecord(article: ArticleRecord): Article {
+  return {
+    id: article.id, siteId: article.siteId, title: article.title,
+    version: typeof article.fields.version === 'string' ? article.fields.version : '',
+    sourceUrl: article.sourceUrl, fields: article.fields, status: article.rewriteStatus,
+    rewritten: article.rewrittenContent || undefined, promptVersion: article.rewritePrompt || undefined, time: displayTime(article.createdAt),
+  }
+}
+
+function resourceFromRecord(resource: ResourceRecord): Resource {
+  return {
+    id: resource.id, siteId: resource.siteId, kind: resource.kind === 'xapk' ? 'apk' : resource.kind,
+    name: resource.relativePath.split('/').at(-1) ?? resource.relativePath,
+    size: `${resource.sizeBytes} B`, path: resource.relativePath, url: resource.sourceUrl, detailUrl: resource.detailUrl,
+    watermarked: false, time: displayTime(resource.createdAt),
+  }
+}
+
+function siteFromRecord(site: SiteRecord): Site {
+  return {
+    id: site.id, revision: site.revision, name: site.name, url: site.baseUrl, note: site.notes, enabled: site.enabled,
+    watermark: site.watermarkDataUrl, watermarkName: site.watermarkName, wmPos: site.watermarkPosition ?? 'br',
+    createdAt: displayTime(site.createdAt), updatedAt: site.updatedAt,
+  }
+}
+
+function siteToRecord(site: Site): SiteRecord {
+  const url = new URL(site.url)
+  const created = Date.parse(site.createdAt.includes('T') ? site.createdAt : `${site.createdAt.replace(' ', 'T')}:00+08:00`)
+  const updated = Date.parse(site.updatedAt)
+  return {
+    id: SiteId(site.id), revision: site.revision, name: site.name, baseUrl: url.href, allowedHosts: [url.hostname],
+    notes: site.note, enabled: site.enabled, ...(site.watermark ? { watermarkDataUrl: site.watermark } : {}),
+    ...(site.watermarkName ? { watermarkName: site.watermarkName } : {}), watermarkPosition: site.wmPos,
+    createdAt: Number.isNaN(created) ? new Date().toISOString() : new Date(created).toISOString(),
+    updatedAt: Number.isNaN(updated) ? new Date().toISOString() : new Date(updated).toISOString(),
+  }
+}
+
+function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Promise<string | null>) {
+  const [sites, setSites] = useState<Site[]>([])
+  const [rules, setRules] = useState<Rule[]>([])
+  const [tasks, setTasks] = useState<Task[]>([])
+  const [resources, setResources] = useState(seedResources)
+  const [articles, setArticles] = useState(seedArticles)
+  const [prompts, setPrompts] = useState(seedPrompts)
+  const [activePrompt, setActivePrompt] = useState('p3')
+  const [proxies, setProxies] = useState(seedProxies)
+  const [syncTargets, setSyncTargets] = useState<readonly SyncTargetSummary[]>([])
+  const [fieldMappings, setFieldMappings] = useState<readonly FieldMappingRecord[]>([])
+  const [syncRuns, setSyncRuns] = useState<readonly SyncRunRecord[]>([])
+  const [toast, setToastState] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const toastTimer = useRef<number>(0)
+  const toastMsg = (m: string) => {
+    setToastState(m)
+    clearTimeout(toastTimer.current)
+    toastTimer.current = window.setTimeout(() => setToastState(null), 2200)
+  }
+
+  const refresh = async (): Promise<void> => {
+    const result = await crawler.snapshot()
+    if (!result.ok) {
+      setLoadError(result.error.message)
+      setLoading(false)
+      return
+    }
+    setSites(result.value.sites.map(siteFromRecord))
+    setRules(result.value.rules.flatMap(rule => {
+      const revision = result.value.ruleRevisions.find(item => item.id === rule.activeRevisionId)
+      if (!revision) return []
+      const saved = revision.rule
+      if (saved.list.itemSelector === '__detail_rule__') return [{
+        id: rule.id, siteId: rule.siteId, type: 'detail' as const, name: rule.name,
+        sampleUrl: saved.detail.sampleUrl,
+        fields: FIXED_DETAIL_FIELD_META.map(([key, label]) => {
+          const field = saved.detail.fields[key]
+          return { key, label, selector: field?.selector ?? key, multiple: field?.multiple ?? false }
+        }),
+        tested: revision.testedAt !== null, updatedAt: displayTime(rule.updatedAt), code: revision.pythonCode,
+      }]
+      return [{
+        id: rule.id, siteId: rule.siteId, type: 'list' as const, name: rule.name,
+        source: { type: saved.mode === 'browser' ? 'click' as const : 'api' as const, url: saved.list.urlTemplate, titleRule: saved.list.title?.selector ?? '', detailUrlRule: saved.list.link.selector },
+        tested: revision.testedAt !== null, updatedAt: displayTime(rule.updatedAt), code: revision.pythonCode,
+      }]
+    }))
+    setTasks(result.value.tasks.map(task => ({
+      id: task.id, revision: task.revision, name: task.name, siteId: task.siteId, startPage: task.startPage, endPage: task.endPage,
+      storageRoot: task.storageRoot,
+      watermark: false, listRuleId: task.listRuleId, detailRuleId: task.detailRuleId,
+      status: task.status === 'queued' ? 'pending' : task.status === 'completed' ? 'done' : task.status === 'interrupted' ? 'failed' : task.status as TaskStatus,
+      collected: task.collected, total: task.total, retries: 0, createdAt: displayTime(task.createdAt),
+    })))
+    setArticles(result.value.articles.map(articleFromRecord))
+    setResources(result.value.resources.map(resourceFromRecord))
+    setSyncTargets(result.value.syncTargets)
+    setFieldMappings(result.value.fieldMappings)
+    setSyncRuns(result.value.syncRuns)
+    setLoadError(null)
+    setLoading(false)
+  }
+
+  useEffect(() => { void refresh() }, [crawler])
+  useEffect(() => {
+    if (!tasks.some(task => task.status === 'running' || task.status === 'paused')) return
+    const timer = window.setInterval(() => { void refresh() }, 1500)
+    return () => window.clearInterval(timer)
+  }, [crawler, tasks])
+
+  const saveSite = async (site: Site): Promise<boolean> => {
+    const timestamp = new Date().toISOString()
+    const url = new URL(site.url)
+    const record: SiteRecord = {
+      id: SiteId(site.id || crypto.randomUUID()), revision: site.id ? site.revision + 1 : 0,
+      name: site.name.trim(), baseUrl: url.href, allowedHosts: [url.hostname], notes: site.note,
+      enabled: site.enabled, ...(site.watermark ? { watermarkDataUrl: site.watermark } : {}),
+      ...(site.watermarkName ? { watermarkName: site.watermarkName } : {}), watermarkPosition: site.wmPos,
+      createdAt: site.id ? new Date(site.createdAt.replace(' ', 'T') + ':00+08:00').toISOString() : timestamp, updatedAt: timestamp,
+    }
+    const result = await crawler.saveSite(record, site.id ? site.revision : null)
+    if (!result.ok) { toastMsg(`保存失败：${result.error.message}`); return false }
+    setSites(current => {
+      const saved = siteFromRecord(result.value)
+      return current.some(item => item.id === saved.id) ? current.map(item => item.id === saved.id ? saved : item) : [saved, ...current]
+    })
+    return true
+  }
+
+  const deleteSite = async (site: Site): Promise<boolean> => {
+    const result = await crawler.deleteSite(SiteId(site.id), site.revision)
+    if (!result.ok) { toastMsg(`删除失败：${result.error.message}`); return false }
+    setSites(current => current.filter(item => item.id !== site.id))
+    return true
+  }
+
+  const saveRule = async (draft: Rule): Promise<boolean> => {
+    const timestamp = new Date().toISOString()
+    const revisionId = RuleRevisionId(crypto.randomUUID())
+    const site = sites.find(item => item.id === draft.siteId)
+    if (!site) { toastMsg('保存失败：采集站点不存在'); return false }
+    const rule = draft.type === 'list' ? {
+      version: SITE_CRAWLER_CONTRACT_VERSION, mode: draft.source.type === 'click' ? 'browser' as const : 'http' as const,
+      list: { urlTemplate: draft.source.url, itemSelector: '__list_rule__', link: { selector: draft.source.detailUrlRule || 'url', required: true as const }, ...(draft.source.titleRule ? { title: { selector: draft.source.titleRule } } : {}) },
+      detail: { sampleUrl: site.url, fields: { title: { selector: 'title', required: true } }, resources: [] },
+    } : {
+      version: SITE_CRAWLER_CONTRACT_VERSION, mode: 'http' as const,
+      list: { urlTemplate: `${site.url}${site.url.includes('?') ? '&' : '?'}page={page}`, itemSelector: '__detail_rule__', link: { selector: 'a', required: true as const } },
+      detail: { sampleUrl: draft.sampleUrl, fields: Object.fromEntries(draft.fields.map(field => [field.key, { selector: field.selector || field.key, multiple: field.multiple, required: field.key === 'title' }])), resources: [] },
+    }
+    const revision: RuleRevisionRecord = { id: revisionId, ruleId: RuleId(draft.id), number: 1, rule, ...(draft.code ? { pythonCode: draft.code } : {}), testedAt: draft.tested ? timestamp : null, createdAt: timestamp }
+    const base: RuleRecord = { id: RuleId(draft.id), siteId: SiteId(draft.siteId), revision: 0, name: draft.name, activeRevisionId: revisionId, createdAt: timestamp, updatedAt: timestamp }
+    const saved = await crawler.saveRuleConfiguration(base, revision)
+    if (!saved.ok) { toastMsg(`保存失败：${saved.error.message}`); return false }
+    await refresh(); return true
+  }
+
+  const deleteRule = async (rule: Rule): Promise<boolean> => {
+    const snapshot = await crawler.snapshot()
+    if (!snapshot.ok) { toastMsg(`删除失败：${snapshot.error.message}`); return false }
+    const persisted = snapshot.value.rules.find(item => item.id === rule.id)
+    if (!persisted) return false
+    const result = await crawler.deleteRule(RuleId(rule.id), persisted.revision)
+    if (!result.ok) { toastMsg(`删除失败：${result.error.message}`); return false }
+    await refresh(); return true
+  }
+
+  const saveTask = async (task: Task): Promise<boolean> => {
+    const timestamp = new Date().toISOString()
+    const existing = tasks.find(item => item.id === task.id)
+    const record: TaskRecord = {
+      id: TaskId(task.id), siteId: SiteId(task.siteId), listRuleId: RuleId(task.listRuleId), detailRuleId: RuleId(task.detailRuleId),
+      revision: existing ? existing.revision + 1 : 0, name: task.name, startPage: task.startPage, endPage: task.endPage,
+      storageRoot: task.storageRoot,
+      status: existing ? (existing.status === 'pending' ? 'queued' : existing.status === 'done' ? 'completed' : existing.status) : 'queued',
+      collected: existing?.collected ?? 0, total: existing?.total ?? 0, skipped: 0,
+      createdAt: existing ? new Date(existing.createdAt.replace(' ', 'T') + ':00+08:00').toISOString() : timestamp, updatedAt: timestamp,
+    }
+    const result = await crawler.saveTask(record, existing?.revision ?? null)
+    if (!result.ok) { toastMsg(`保存失败：${result.error.message}`); return false }
+    await refresh(); return true
+  }
+
+  const deleteTask = async (task: Task): Promise<boolean> => {
+    const result = await crawler.deleteTask(TaskId(task.id))
+    if (!result.ok) { toastMsg(`删除失败：${result.error.message}`); return false }
+    await refresh(); return true
+  }
+
+  const startTask = async (task: Task): Promise<boolean> => {
+    const result = await crawler.startTask(TaskId(task.id), task.revision)
+    if (!result.ok) { toastMsg(`启动失败：${result.error.message}`); return false }
+    await refresh(); return true
+  }
+
+  const pauseTask = async (task: Task): Promise<boolean> => {
+    const result = await crawler.pauseTask(TaskId(task.id), task.revision)
+    if (!result.ok) { toastMsg(`暂停失败：${result.error.message}`); return false }
+    await refresh(); return true
+  }
+
+  const loadArticlesPage = async (page: number, pageSize: number, siteId: string, keyword: string) => {
+    const result = await crawler.listArticlesPage(page, pageSize, siteId ? SiteId(siteId) : null, keyword)
+    if (!result.ok) return { ok: false as const, message: result.error.message }
+    return { ok: true as const, items: result.value.items.map(articleFromRecord), total: result.value.total }
+  }
+
+  const deleteArticles = async (ids: readonly string[]): Promise<boolean> => {
+    const result = await crawler.deleteArticlesWithImages(ids.map(ArticleId))
+    if (!result.ok) { toastMsg(`删除失败：${result.error.message}`); return false }
+    setArticles(current => current.filter(article => !ids.includes(article.id)))
+    toastMsg(`已删除 ${result.value.deletedArticles} 条采集数据${result.value.failedImages ? `，${result.value.failedImages} 张图片删除失败` : ''}`)
+    return true
+  }
+
+  const loadTaskArticlesPage = async (taskId: string, page: number, pageSize: number) => {
+    const result = await crawler.listTaskArticlesPage(TaskId(taskId), page, pageSize)
+    if (!result.ok) return { ok: false as const, message: result.error.message }
+    return { ok: true as const, items: result.value.items.map(articleFromRecord), total: result.value.total }
+  }
+
+  const clearTaskArticles = async (taskId: string): Promise<boolean> => {
+    const result = await crawler.clearTaskArticles(TaskId(taskId))
+    if (!result.ok) { toastMsg(`清空失败：${result.error.message}`); return false }
+    await refresh()
+    toastMsg(`已清空 ${result.value.deletedArticles} 条采集数据${result.value.failedImages ? `，${result.value.failedImages} 张图片删除失败` : ''}`)
+    return true
+  }
+
+  const saveArticleRewrite = async (id: string, status: Article['status'], content: string, prompt: string): Promise<boolean> => {
+    const result = await crawler.saveArticleRewrite(ArticleId(id), status, content, prompt)
+    if (!result.ok) { toastMsg(`保存仿写状态失败：${result.error.message}`); return false }
+    return true
+  }
+
+  const loadResourcesPage = async (page: number, pageSize: number, siteId: string, kind: Resource['kind'] | 'all', keyword: string) => {
+    const result = await crawler.listResourcesPage(page, pageSize, siteId ? SiteId(siteId) : null, kind === 'all' ? null : kind, keyword)
+    if (!result.ok) return { ok: false as const, message: result.error.message }
+    return { ok: true as const, items: result.value.items.map(resourceFromRecord), total: result.value.total }
+  }
+
+  const testListSource = async (siteId: string, source: ListSource) => {
+    const site = sites.find(item => item.id === siteId)
+    if (!site) return { ok: false as const, message: '采集站点不存在' }
+    try {
+      const result = await crawler.testListSource({ site: siteToRecord(site), type: source.type, url: source.url, page: 1 })
+      if (!result.ok) return { ok: false as const, message: result.error.message }
+      return { ok: true as const, value: result.value }
+    } catch (error) {
+      return { ok: false as const, message: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const testDetailSource = async (siteId: string, url: string) => {
+    const site = sites.find(item => item.id === siteId)
+    if (!site) return { ok: false as const, message: '采集站点不存在' }
+    try {
+      const result = await crawler.testDetailSource({ site: siteToRecord(site), url })
+      if (!result.ok) return { ok: false as const, message: result.error.message }
+      return { ok: true as const, value: result.value }
+    } catch (error) {
+      return { ok: false as const, message: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const runPythonRule = async (code: string, ruleType: 'list' | 'detail', argument: string) => {
+    try {
+      const result = await crawler.runPythonRule({ code, ruleType, argument, timeoutMs: 30_000 })
+      if (!result.ok) return { ok: false as const, message: result.error.message }
+      return { ok: true as const, value: result.value }
+    } catch (error) {
+      return { ok: false as const, message: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const saveSyncTarget = async (target: SyncTargetRecord) => {
+    const result = await crawler.saveSyncTarget(target)
+    if (!result.ok) return { ok: false as const, message: result.error.message }
+    await refresh(); return { ok: true as const, value: result.value }
+  }
+  const deleteSyncTarget = async (id: string) => {
+    const result = await crawler.deleteSyncTarget(SyncTargetId(id))
+    if (!result.ok) return { ok: false as const, message: result.error.message }
+    await refresh(); return { ok: true as const }
+  }
+  const testSyncTarget = async (target: SyncTargetRecord) => {
+    const result = await crawler.testSyncTarget(target)
+    return result.ok ? { ok: true as const, value: result.value } : { ok: false as const, message: result.error.message }
+  }
+  const loadMysqlColumns = async (targetId: string, table: string) => {
+    const result = await crawler.listMysqlColumns(SyncTargetId(targetId), table)
+    return result.ok ? { ok: true as const, value: result.value } : { ok: false as const, message: result.error.message }
+  }
+  const saveFieldMapping = async (mapping: FieldMappingRecord) => {
+    const result = await crawler.saveFieldMapping(mapping)
+    if (!result.ok) return { ok: false as const, message: result.error.message }
+    await refresh(); return { ok: true as const }
+  }
+  const deleteFieldMapping = async (id: string) => {
+    const result = await crawler.deleteFieldMapping(FieldMappingId(id))
+    if (!result.ok) return { ok: false as const, message: result.error.message }
+    await refresh(); return { ok: true as const }
+  }
+  const synchronize = async (targetId: string) => {
+    const result = await crawler.syncArticles(SyncTargetId(targetId))
+    if (!result.ok) return { ok: false as const, message: result.error.message }
+    await refresh(); return { ok: true as const, value: result.value }
+  }
+
+  const sitesRef = useRef(sites)
+  sitesRef.current = sites
+  const tasksRef = useRef(tasks)
+  tasksRef.current = tasks
+
+  const emitOutputs = (t: Task) => {
+    const site = slug(sitesRef.current.find((s) => s.id === t.siteId)?.name ?? 'site')
+    const picks = [APPS[Math.floor(Math.random() * APPS.length)], APPS[Math.floor(Math.random() * APPS.length)]]
+    const time = now()
+    setResources((rs) => [
+      ...picks.flatMap((a, i) => [
+        { id: uid('r'), siteId: t.siteId, taskId: t.id, kind: 'image' as const, name: 'screenshot_01.webp', size: '254 KB', path: `/data/crawler/${site}/${slug(a.t)}/screenshot_01.webp`, url: IMG[(i + 2) % 4], watermarked: t.watermark, time },
+        { id: uid('r'), siteId: t.siteId, taskId: t.id, kind: 'apk' as const, name: `${slug(a.t)}_${a.v}.apk`, size: '86.2 MB', path: `/data/crawler/${site}/${slug(a.t)}/${slug(a.t)}_${a.v}.apk`, watermarked: false, time },
+      ]),
+      ...rs,
+    ])
+    setArticles((as) => [
+      ...picks.map((a) => ({ id: uid('a'), siteId: t.siteId, title: a.t, version: a.v, sourceUrl: `${t.entryUrl}/${slug(a.t)}`, original: a.d, status: 'raw' as const, time })),
+      ...as,
+    ])
+  }
+
+  return {
+    sites, setSites, rules, setRules, tasks, setTasks, resources, setResources, articles, setArticles,
+    prompts, setPrompts, activePrompt, setActivePrompt, proxies, setProxies, toast, toastMsg, loading, loadError, refresh,
+    saveSite, deleteSite, saveRule, deleteRule, saveTask, deleteTask, startTask, pauseTask, testListSource, testDetailSource, runPythonRule, loadArticlesPage, loadTaskArticlesPage, clearTaskArticles, saveArticleRewrite, deleteArticles, loadResourcesPage, pickDirectory,
+    syncTargets, fieldMappings, syncRuns, saveSyncTarget, deleteSyncTarget, testSyncTarget, loadMysqlColumns, saveFieldMapping, deleteFieldMapping, synchronize,
+    siteName: (id: string) => sites.find((s) => s.id === id)?.name ?? '—',
+  }
+}
+
+type Store = ReturnType<typeof useStoreValue>
+const Ctx = createContext<Store | null>(null)
+export function StoreProvider({ crawler, pickDirectory, children }: { crawler: SiteCrawlerRemoteClient; pickDirectory: () => Promise<string | null>; children: ReactNode }) {
+  const v = useStoreValue(crawler, pickDirectory)
+  return <Ctx.Provider value={v}>{children}</Ctx.Provider>
+}
+export const useStore = () => useContext(Ctx)!
+
+// ---------- Python code generation ----------
+const q = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+
+export type ListDraft = Pick<ListRule, 'source'>
+export type DetailDraft = Pick<DetailRule, 'sampleUrl' | 'fields'>
+
+export function genListPy(r: ListDraft, siteName: string, siteBaseUrl = '') {
+  if (r.source.type === 'api') {
+    return `# -*- coding: utf-8 -*-
+# 列表采集规则 · ${siteName} · 接口
+import json
+import sys
+from urllib.parse import urljoin
+from urllib.request import Request, urlopen
+
+SOURCE_URL = "${q(r.source.url)}"
+SITE_BASE_URL = "${q(siteBaseUrl)}"
+TITLE_RULE = "${q(r.source.titleRule)}"
+DETAIL_URL_RULE = "${q(r.source.detailUrlRule)}"
+
+
+def crawl_list(page: int) -> list[dict]:
+    url = SOURCE_URL.replace("{page}", str(page))
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0 HarnessCrawler/1.0"})
+    with urlopen(request, timeout=15) as response:
+        payload = json.load(response)
+    rows = payload if isinstance(payload, list) else next((v for v in payload.values() if isinstance(v, list)), [])
+    return [{"title": str(row.get(TITLE_RULE, "")), "url": urljoin(SITE_BASE_URL or url, str(row.get(DETAIL_URL_RULE, "")))} for row in rows]
+
+
+if __name__ == "__main__":
+    page = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    print(json.dumps(crawl_list(page), ensure_ascii=False, indent=2))
+`
+  }
+  return `# -*- coding: utf-8 -*-
+# 列表采集规则 · ${siteName} · 点击分页
+import json
+import sys
+from urllib.parse import urljoin
+
+import requests
+from parsel import Selector
+
+SOURCE_URL = "${q(r.source.url)}"
+SITE_BASE_URL = "${q(siteBaseUrl)}"
+
+
+def crawl_list(page: int = 1) -> list[dict]:
+    url = SOURCE_URL.replace("{page}", str(page))
+    resp = requests.get(url, timeout=15)
+    resp.raise_for_status()
+    sel = Selector(resp.text)
+    titles = sel.css("${q(r.source.titleRule)}").getall()
+    links = sel.css("${q(r.source.detailUrlRule)}").getall()
+    return [{"title": title.strip(), "url": urljoin(SITE_BASE_URL or url, href)} for title, href in zip(titles, links)]
+
+
+if __name__ == "__main__":
+    page = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    print(json.dumps(crawl_list(page), ensure_ascii=False, indent=2))
+`
+}
+
+export function genDetailPy(r: DetailDraft, siteName: string) {
+  return `# -*- coding: utf-8 -*-
+# 详情页采集规则 · ${siteName}
+import html as html_module
+import json
+import re
+import sys
+from urllib.parse import urljoin
+from urllib.request import Request, urlopen
+
+SAMPLE_URL = "${q(r.sampleUrl)}"
+HEADERS = {"User-Agent": "Mozilla/5.0 HarnessCrawler/1.0"}
+
+
+def clean(fragment: str) -> str:
+    text = re.sub(r"<[^>]+>", "", fragment)
+    return re.sub(r"\\s+", " ", html_module.unescape(text)).strip()
+
+
+def first(source: str, pattern: str) -> str:
+    match = re.search(pattern, source, re.I | re.S)
+    return clean(match.group(1)) if match else ""
+
+
+def fragment(source: str, pattern: str) -> str:
+    match = re.search(pattern, source, re.I | re.S)
+    return match.group(1).strip() if match else ""
+
+
+def info(source: str, label: str) -> str:
+    pattern = r"<li[^>]*>\\s*<em>\\s*" + re.escape(label) + r"[：:]?\\s*</em>(.*?)</li>"
+    return first(source, pattern)
+
+
+def crawl_detail(url: str) -> dict:
+    request = Request(url, headers=HEADERS)
+    with urlopen(request, timeout=20) as response:
+        source = response.read().decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+        final_url = response.geturl()
+    seo_title = first(source, r"<title[^>]*>(.*?)</title>")
+    seo_title = re.sub(r"\\s*-\\s*3322软件站\\s*$", "", seo_title)
+    keyword_match = re.search(r"<meta[^>]+name=[\\\"']keywords[\\\"'][^>]+content=[\\\"']([^\\\"']*)", source, re.I)
+    thumb = first(source, r"class=[\\\"'][^\\\"']*mobdet_pic[^\\\"']*[\\\"'][^>]*>.*?<img[^>]+src=[\\\"']([^\\\"']+)")
+    photos = []
+    gallery = re.search(r"id=[\\\"']snapShotWrap[\\\"'](.*?)(?:</div>\\s*</div>\\s*</div>)", source, re.I | re.S)
+    if gallery:
+        for image in re.findall(r"<img[^>]+(?:src|data-src)=[\\\"']([^\\\"']+)", gallery.group(1), re.I):
+            absolute = urljoin(final_url, image)
+            if absolute not in photos:
+                photos.append(absolute)
+    raw_size = info(source, "大小")
+    size_match = re.match(r"^([\\d.]+)\\s*([a-z]+)$", raw_size, re.I)
+    return {
+        "title": seo_title,
+        "seokeyword": clean(keyword_match.group(1)) if keyword_match else "",
+        "apptitle": first(source, r"class=[\\\"'][^\\\"']*mob_del_name[^\\\"']*[\\\"'][^>]*>.*?<h1[^>]*>(.*?)</h1>"),
+        "thumb": urljoin(final_url, thumb) if thumb else "",
+        "keywords": "",
+        "contenturl": final_url,
+        "apkname": "",
+        "apkpgname": info(source, "包名"),
+        "md5value": info(source, "MD5"),
+        "product": info(source, "厂商"),
+        "version": info(source, "版本"),
+        "filesize": size_match.group(1) if size_match else raw_size,
+        "byteType": size_match.group(2).upper() if size_match else "",
+        "bah": info(source, "备案号"),
+        "catType": info(source, "类别"),
+        "photos": ",".join(photos),
+        "content": fragment(source, r'''id=["']xqjs["'].*?class=["'][^"']*des[^"']*["'][^>]*>(.*?)(?=<div[^>]+class=["'][^"']*comm_itembox)'''),
+    }
+
+
+if __name__ == "__main__":
+    target = sys.argv[1] if len(sys.argv) > 1 else SAMPLE_URL
+    print(json.dumps(crawl_detail(target), ensure_ascii=False, indent=2))
+`
+}
+
+export const SAMPLE_VALUES: Record<string, string | string[]> = {
+  title: 'PUBG MOBILE',
+  version: '3.4.0',
+  size: '1.21 GB',
+  icon: 'https://image.winudf.com/v2/image1/icon.png',
+  screenshots: ['…/screen_01.webp', '…/screen_02.webp', '…/screen_03.webp'],
+  description: '<p>PUBG MOBILE is the original battle royale game…</p>',
+  download_url: 'https://d.apkpure.com/b/XAPK/com.tencent.ig?version=latest',
+}
+export const SAMPLE_LIST = APPS.map((a, i) => ({ title: a.t, url: `/${slug(a.t)}/com.app.${i}`, thumb: `…/thumb_${i}.webp` }))
