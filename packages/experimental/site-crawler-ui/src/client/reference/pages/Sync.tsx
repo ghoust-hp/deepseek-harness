@@ -27,7 +27,7 @@ const sourceOptions = [
 ]
 
 const fixedTables = ['v9_download_cg', 'v9_download_cg_data']
-const mainDefaults = { catid: 'fields.catType', typeid: 'const:0', title: 'fields.title', style: 'const:', thumb: 'resource:thumb', keywords: 'fields.keywords', description: 'content:255', posids: 'const:0', url: 'sourceUrl', username: 'const:admin', inputtime: 'unix:now', updatetime: 'unix:now', apkname: 'fields.apkname', apkpgname: 'fields.apkpgname', md5value: 'fields.md5value', product: 'fields.product', version: 'fields.version', filesize: 'fields.filesize', stars: 'const:5', seokeyword: 'fields.seokeyword', listshow: 'const:1', apptitle: 'fields.apptitle', byteType: 'fields.byteType', bah: 'fields.bah', ori_url: 'sourceUrl' }
+const mainDefaults = { catid: 'const:0', typeid: 'const:0', title: 'fields.title', style: 'const:', thumb: 'resource:thumb', keywords: 'fields.keywords', description: 'content:255', posids: 'const:0', url: 'sourceUrl', username: 'const:admin', inputtime: 'unix:now', updatetime: 'unix:now', apkname: 'fields.apkname', apkpgname: 'fields.apkpgname', md5value: 'fields.md5value', product: 'fields.product', version: 'fields.version', filesize: 'fields.filesize', stars: 'const:5', seokeyword: 'fields.seokeyword', listshow: 'const:1', apptitle: 'fields.apptitle', byteType: 'fields.byteType', bah: 'fields.bah', ori_url: 'sourceUrl' }
 const dataDefaults = { id: 'parent:id', content: 'rewrite:content', downfiles: 'resource:apk', photos: 'resource:photos-json' }
 const detailFieldNames = new Set(FIXED_DETAIL_FIELD_META.map(([key]) => key))
 

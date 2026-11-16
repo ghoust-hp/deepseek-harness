@@ -9,6 +9,16 @@ type TableRow = RowDataPacket & { TABLE_NAME: string }
 type ColumnRow = RowDataPacket & { COLUMN_NAME: string; COLUMN_TYPE: string; COLUMN_COMMENT: string; IS_NULLABLE: 'YES' | 'NO'; COLUMN_DEFAULT: string | null }
 const SUPPORTED_TABLES = ['v9_download_cg', 'v9_download_cg_data'] as const
 
+/**
+ * Replace the legacy category-name mapping that cannot be inserted into MySQL's integer `catid` column.
+ * @param mapping - Persisted target-table mapping.
+ * @returns The original mapping, or a copy using the table's numeric default category.
+ */
+export function normalizeFieldMapping(mapping: FieldMappingRecord): FieldMappingRecord {
+  if (mapping.table !== 'v9_download_cg' || mapping.fields.catid !== 'fields.catType') return mapping
+  return { ...mapping, fields: { ...mapping.fields, catid: 'const:0' } }
+}
+
 function options(target: SyncTargetRecord): ConnectionOptions {
   return { host: target.host, port: target.port, database: target.database, user: target.username, password: target.password, connectTimeout: 10_000, charset: 'UTF8_GENERAL_CI' }
 }
@@ -59,10 +69,15 @@ export class MysqlSyncService {
 
   async synchronize(targetId: SyncTargetId): Promise<SyncResult> {
     const target = this.requireTarget(targetId)
-    const mappings = this.repository.listFieldMappings().filter(mapping => mapping.targetId === targetId)
+    const persistedMappings = this.repository.listFieldMappings().filter(mapping => mapping.targetId === targetId)
+    const normalizedMappings = persistedMappings.map(normalizeFieldMapping)
+    const mappings = [...normalizedMappings]
       .sort((left, right) => SUPPORTED_TABLES.indexOf(left.table as typeof SUPPORTED_TABLES[number]) - SUPPORTED_TABLES.indexOf(right.table as typeof SUPPORTED_TABLES[number]))
     if (mappings.length !== 2 || !SUPPORTED_TABLES.every(table => mappings.some(mapping => mapping.table === table))) {
       throw new RepositoryError('missing-record', 'Both v9_download_cg and v9_download_cg_data mappings are required')
+    }
+    for (const [index, mapping] of normalizedMappings.entries()) {
+      if (mapping !== persistedMappings[index]) await this.repository.saveFieldMapping(mapping)
     }
     const articles = this.repository.listArticles()
     const connection = await mysql.createConnection(options(target))
