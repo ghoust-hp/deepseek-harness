@@ -17,6 +17,8 @@ export type ArticleId = Branded<'ArticleId'>
 export type SyncTargetId = Branded<'SyncTargetId'>
 export type FieldMappingId = Branded<'FieldMappingId'>
 export type SyncRunId = Branded<'SyncRunId'>
+export type SyncTaskId = Branded<'SyncTaskId'>
+export type SyncLogId = Branded<'SyncLogId'>
 
 export const SiteId = (value: string): SiteId => brandString<SiteId>(value)
 export const RuleId = (value: string): RuleId => brandString<RuleId>(value)
@@ -29,6 +31,8 @@ export const ArticleId = (value: string): ArticleId => brandString<ArticleId>(va
 export const SyncTargetId = (value: string): SyncTargetId => brandString<SyncTargetId>(value)
 export const FieldMappingId = (value: string): FieldMappingId => brandString<FieldMappingId>(value)
 export const SyncRunId = (value: string): SyncRunId => brandString<SyncRunId>(value)
+export const SyncTaskId = (value: string): SyncTaskId => brandString<SyncTaskId>(value)
+export const SyncLogId = (value: string): SyncLogId => brandString<SyncLogId>(value)
 
 const httpUrl = z.url().refine((value) => {
   const protocol = new URL(value).protocol
@@ -60,6 +64,7 @@ export const crawlRuleSchema = z.object({
   }).strict(),
   detail: z.object({
     sampleUrl: httpUrl,
+    contentType: z.enum(['software', 'game']).optional(),
     fields: z.record(z.string().regex(/^[a-z][a-zA-Z0-9_]*$/), selectorSchema).refine(
       (fields) => Object.values(fields).some((field) => field.required),
       'At least one detail field must be required',
@@ -157,6 +162,7 @@ export interface TaskRecord {
   readonly endPage: number
   /** Absolute task-specific root for downloaded assets; empty uses the engine default. */
   readonly storageRoot: string
+  readonly watermark?: boolean | undefined
   readonly status: TaskStatus
   readonly collected: number
   readonly total: number
@@ -197,6 +203,7 @@ export const taskRecordSchema: z.ZodType<TaskRecord> = z.object({
   listRuleId: z.string().min(1).transform(RuleId), detailRuleId: z.string().min(1).transform(RuleId), revision: revisionSchema,
   name: z.string().trim().min(1).max(200), startPage: z.number().int().positive(), endPage: z.number().int().positive(),
   storageRoot: z.string().max(4096).default(''),
+  watermark: z.boolean().optional(),
   status: z.enum(taskStatuses), createdAt: timestampSchema, updatedAt: timestampSchema,
   collected: z.number().int().nonnegative().default(0), total: z.number().int().nonnegative().default(0), skipped: z.number().int().nonnegative().default(0),
 }).strict()
@@ -222,6 +229,7 @@ export interface CrawlRequestRecord {
 }
 
 export interface ResourceRecord {
+  readonly watermarked?: boolean | undefined
   readonly id: ResourceId
   readonly runId: TaskRunId
   readonly siteId: SiteId
@@ -245,7 +253,18 @@ export interface ResourcePage {
   readonly total: number
 }
 
+/** Persisted image work travels with its article. */
+export const crawlerImageJobSchema = z.object({
+  url: z.url(),
+  relativePath: z.string().min(1),
+  storageRoot: z.string().min(1),
+  status: z.enum(['pending', 'done', 'failed']),
+  error: z.string().optional(),
+}).strict()
+export type CrawlerImageJob = z.infer<typeof crawlerImageJobSchema>
+
 export interface ArticleRecord {
+  readonly images?: readonly CrawlerImageJob[] | undefined
   readonly id: ArticleId
   readonly taskId: TaskId | null
   readonly runId: TaskRunId | null
@@ -283,6 +302,8 @@ export interface SyncTargetRecord {
   readonly database: string
   readonly username: string
   readonly password: string
+  /** Public HTTP(S) origin serving downloaded images. */
+  readonly imageOrigin?: string | undefined
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -310,6 +331,97 @@ export interface SyncRunRecord {
   readonly createdAt: string
 }
 
+export interface MysqlCategory {
+  readonly id: number
+  readonly name: string
+  readonly parentId: number
+}
+
+export type SyncTaskScope =
+  | { readonly mode: 'batch'; readonly runId: TaskRunId }
+  | { readonly mode: 'fixed'; readonly articleIds: readonly ArticleId[] }
+
+export interface SyncCategoryMapping {
+  readonly sourceCategory: string
+  readonly targetCategoryId: number
+  readonly targetCategoryName: string
+}
+
+export interface SyncTaskRecord {
+  readonly id: SyncTaskId
+  readonly name: string
+  readonly targetId: SyncTargetId
+  readonly scope: SyncTaskScope
+  readonly categoryId: number
+  readonly categoryName: string
+  readonly categoryMappings?: readonly SyncCategoryMapping[] | undefined
+  readonly status: 'queued' | 'running' | 'completed' | 'partial' | 'failed'
+  readonly total: number
+  readonly processed: number
+  readonly succeeded: number
+  readonly failed: number
+  readonly skipped: number
+  readonly detail: string
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly startedAt: string | null
+  readonly finishedAt: string | null
+}
+
+export interface SyncLogRecord {
+  readonly id: SyncLogId
+  readonly taskId: SyncTaskId
+  readonly articleId: ArticleId
+  readonly title: string
+  readonly sourceUrl: string
+  readonly categoryId: number
+  readonly contentId: number | null
+  readonly status: 'succeeded' | 'failed' | 'skipped'
+  readonly detail: string
+  readonly createdAt: string
+}
+
+/** Latest recorded synchronization outcome for an article. */
+export interface ArticleSyncStatus {
+  readonly status: 'succeeded' | 'failed' | 'unsynced'
+  readonly database: string | null
+}
+
+/** Operational totals and recent activity for the collection overview. */
+export interface CrawlerOverview {
+  readonly trend: readonly { readonly date: string; readonly count: number }[]
+  readonly pendingRewrite: number
+  readonly todaySyncFailures: number
+  readonly running: readonly { readonly id: string; readonly name: string; readonly kind: 'crawl' | 'sync'; readonly processed: number; readonly total: number }[]
+  readonly failures: readonly { readonly id: string; readonly name: string; readonly kind: 'crawl' | 'sync'; readonly detail: string; readonly at: string }[]
+}
+
+export interface LocalQueryResult {
+  readonly columns: readonly string[]
+  readonly rows: readonly (readonly (string | number | null)[])[]
+  readonly truncated: boolean
+}
+
+export interface SyncLogPage {
+  readonly items: readonly SyncLogRecord[]
+  readonly page: number
+  readonly pageSize: number
+  readonly total: number
+}
+
+export const rewritePromptSettingsSchema = z.object({
+  prompts: z.array(z.object({
+    id: z.uuid(), name: z.string().trim().min(1).max(200),
+    content: z.string().max(100_000).refine(value => value.includes('{content}')),
+    createdAt: z.string().min(1),
+    type: z.enum(['software', 'game']).default('software'),
+  }).strip()).max(1000),
+  activeId: z.string().optional(),
+}).strict().transform(({ prompts }) => ({ prompts })).refine(settings =>
+  new Set(settings.prompts.map(prompt => prompt.id)).size === settings.prompts.length,
+)
+export type RewritePromptSettings = z.infer<typeof rewritePromptSettingsSchema>
+
 export interface MysqlColumn { readonly name: string; readonly type: string; readonly comment: string; readonly nullable: boolean; readonly defaultValue: string | null }
 export interface SyncResult { readonly run: SyncRunRecord }
 
@@ -317,6 +429,12 @@ export const syncTargetRecordSchema: z.ZodType<SyncTargetRecord> = z.object({
   id: z.string().min(1).transform(SyncTargetId), name: z.string().trim().min(1).max(200),
   host: z.string().trim().min(1).max(253), port: z.number().int().min(1).max(65535),
   database: z.string().regex(/^[A-Za-z0-9_$-]{1,64}$/), username: z.string().min(1).max(128), password: z.string().max(4096),
+  imageOrigin: z.string().trim().max(2048).optional().refine(value => {
+    if (value === undefined) return true
+    const url = URL.parse(value)
+    return url !== null && (url.protocol === 'http:' || url.protocol === 'https:') &&
+      !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash
+  }, '请输入有效的 HTTP 或 HTTPS 图片域名，例如 https://pic.example.com'),
   createdAt: timestampSchema, updatedAt: timestampSchema,
 }).strict()
 
@@ -325,6 +443,23 @@ export const fieldMappingRecordSchema: z.ZodType<FieldMappingRecord> = z.object(
   table: z.string().regex(/^[A-Za-z0-9_$-]{1,64}$/),
   fields: z.record(z.string().regex(/^[A-Za-z0-9_$-]{1,64}$/), z.string().min(1).max(128)),
   createdAt: timestampSchema, updatedAt: timestampSchema,
+}).strict()
+
+export const syncTaskRecordSchema: z.ZodType<SyncTaskRecord> = z.object({
+  id: z.string().min(1).transform(SyncTaskId), name: z.string().trim().min(1).max(200),
+  targetId: z.string().min(1).transform(SyncTargetId),
+  scope: z.discriminatedUnion('mode', [
+    z.object({ mode: z.literal('batch'), runId: z.string().min(1).transform(TaskRunId) }).strict(),
+    z.object({ mode: z.literal('fixed'), articleIds: z.array(z.string().min(1).transform(ArticleId)).min(1).max(100_000).readonly() }).strict(),
+  ]),
+  categoryId: z.number().int().positive(), categoryName: z.string().min(1).max(200),
+  categoryMappings: z.array(z.object({
+    sourceCategory: z.string().min(1).max(200), targetCategoryId: z.number().int().positive(), targetCategoryName: z.string().min(1).max(200),
+  }).strict()).min(1).max(10_000).readonly().optional(),
+  status: z.enum(['queued', 'running', 'completed', 'partial', 'failed']),
+  total: z.number().int().nonnegative(), processed: z.number().int().nonnegative(), succeeded: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(), skipped: z.number().int().nonnegative(), detail: z.string().max(4096),
+  createdAt: timestampSchema, updatedAt: timestampSchema, startedAt: timestampSchema.nullable(), finishedAt: timestampSchema.nullable(),
 }).strict()
 
 export type CrawlerFailure =
@@ -424,7 +559,24 @@ export interface PythonRuleRunResult {
   readonly stderrTruncated: boolean
 }
 
+/** Request limits used by new collection runs. */
+export const crawlerRequestTimeoutSchema = z.number().int().min(5).max(300)
+export const defaultCrawlerRequestTimeout = 30
+export const crawlerRequestRateSchema = z.number().int().min(1).max(600)
+export const defaultCrawlerRequestRate = 30
+
+/** Page request interval and per-request deadline, both in seconds. */
+export const crawlerSystemSettingsSchema = z.object({
+  requestIntervalSeconds: z.union([z.literal(-1), z.number().min(0.1).max(60)]),
+  requestTimeoutSeconds: crawlerRequestTimeoutSchema,
+  detailConcurrency: z.number().int().min(0).max(6).default(0),
+  imageConcurrency: z.number().int().min(0).max(4).default(0),
+}).strict()
+export type CrawlerSystemSettings = z.infer<typeof crawlerSystemSettingsSchema>
+
 export interface EngineRunRequest {
+  readonly requestTimeoutSeconds?: number
+  readonly requestIntervalSeconds?: number
   readonly task: TaskRecord
   readonly run: TaskRunRecord
   readonly site: SiteRecord
@@ -438,6 +590,7 @@ export interface EngineRunRequest {
 
 /** One normalized article produced by a provider before Host persistence. */
 export interface EngineArticle {
+  readonly images?: readonly CrawlerImageJob[] | undefined
   readonly sourceUrl: string
   readonly title: string
   readonly fields: Readonly<Record<string, string | readonly string[]>>
@@ -445,6 +598,7 @@ export interface EngineArticle {
 
 /** One downloaded resource produced by a provider before Host persistence. */
 export interface EngineResource {
+  readonly watermarked?: boolean | undefined
   readonly kind: ResourceRecord['kind']
   readonly sourceUrl: string
   readonly detailUrl: string
@@ -455,10 +609,20 @@ export interface EngineResource {
 }
 
 /** Replaceable crawler provider consumed by the Host supervisor. */
+/** Resolve host-wide concurrency from the available logical CPU count. */
+export function resolveCrawlerConcurrency(threads: number): { detail: number; images: number } {
+  return {
+    detail: Math.max(2, Math.min(6, Math.floor(threads / 2))),
+    images: Math.max(1, Math.min(4, Math.floor(threads / 3))),
+  }
+}
+
 export interface CrawlerEngine {
+  setDetailConcurrency(limit: number): void
   testRule(request: RuleTestRequest): Promise<RuleTestResult>
   testListSource(request: ListSourceTestRequest): Promise<ListSourceTestResult>
   testDetailSource(request: DetailSourceTestRequest): Promise<DetailSourceTestResult>
+  downloadImage(job: CrawlerImageJob, site: SiteRecord, detailUrl: string, signal: AbortSignal): Promise<EngineResource>
   run(request: EngineRunRequest): Promise<void>
   pause(runId: TaskRunId): Promise<void>
   cancel(runId: TaskRunId): Promise<void>
@@ -466,6 +630,12 @@ export interface CrawlerEngine {
 
 /** Host-owned operations consumed by Remote, tools, and the Client transport. */
 export interface SiteCrawlerHost {
+  /** @param timeZone - IANA time zone for calendar-day totals. @returns Current overview statistics. */
+  retryTaskImages(id: TaskId): Promise<void>
+  getSystemSettings(): CrawlerSystemSettings
+  saveSystemSettings(settings: CrawlerSystemSettings): Promise<CrawlerSystemSettings>
+  getOverview(timeZone: string): CrawlerOverview
+  queryLocalData(sql: string): Promise<LocalQueryResult>
   listSites(): readonly SiteRecord[]
   saveSite(site: SiteRecord, expectedRevision: number | null): Promise<SiteRecord>
   deleteSite(id: SiteId, expectedRevision: number): Promise<void>
@@ -488,14 +658,33 @@ export interface SiteCrawlerHost {
   pauseTask(id: TaskId, expectedRevision: number): Promise<TaskRecord>
   cancelTask(id: TaskId, expectedRevision: number): Promise<TaskRecord>
   listResources(): readonly ResourceRecord[]
+  /**
+   * Delete a local resource and unlink its file when it has no other resource records.
+   * @param id - Resource to delete.
+   */
+  deleteResource(id: ResourceId): Promise<void>
+  /** @param id - Resource whose containing directory opens in the host file manager. */
+  /** @param id - Downloaded image to read. @returns A data URL containing the stored file. */
+  readResourceImage(id: ResourceId): Promise<string>
+  openResourceDirectory(id: ResourceId): Promise<void>
   listResourcesPage(page: number, pageSize: number, siteId: SiteId | null, kind: ResourceRecord['kind'] | null, keyword: string): ResourcePage
   listArticles(): readonly ArticleRecord[]
   listArticlesPage(page: number, pageSize: number, siteId: SiteId | null, keyword: string): ArticlePage
   listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number): ArticlePage
+  listRunArticles(runId: TaskRunId): readonly ArticleRecord[]
   deleteArticles(ids: readonly ArticleId[]): Promise<number>
   deleteArticlesWithImages(ids: readonly ArticleId[]): Promise<ArticleDeleteResult>
+  /** Remove persisted collection and synchronization records for this host. */
+  clearCollectedData(): Promise<void>
   clearTaskArticles(taskId: TaskId): Promise<ArticleDeleteResult>
-  saveArticleRewrite(id: ArticleId, status: ArticleRecord['rewriteStatus'], content: string, prompt: string): Promise<ArticleRecord>
+  /**
+   * Generate and persist a rewrite with the selected prompt.
+   * @param id - Collected article.
+   * @param promptId - Saved prompt identifier.
+   * @param contentType - Rule-assigned type or the user's selection for legacy data.
+   * @returns Article with its generated text and the original fields.
+   */
+  rewriteArticle(id: ArticleId, promptId: string, contentType: 'software' | 'game'): Promise<ArticleRecord>
   listSyncTargets(): readonly SyncTargetSummary[]
   saveSyncTarget(target: SyncTargetRecord): Promise<SyncTargetSummary>
   deleteSyncTarget(id: SyncTargetId): Promise<void>
@@ -506,6 +695,21 @@ export interface SiteCrawlerHost {
   deleteFieldMapping(id: FieldMappingId): Promise<void>
   listSyncRuns(): readonly SyncRunRecord[]
   syncArticles(targetId: SyncTargetId): Promise<SyncResult>
+  listTaskRuns(): readonly TaskRunRecord[]
+  listMysqlCategories(targetId: SyncTargetId): Promise<readonly MysqlCategory[]>
+  readRewritePrompts(): RewritePromptSettings
+  saveRewritePrompts(settings: RewritePromptSettings): Promise<RewritePromptSettings>
+  listSyncTasks(): readonly SyncTaskRecord[]
+  saveSyncTask(task: SyncTaskRecord): Promise<SyncTaskRecord>
+  deleteSyncTask(id: SyncTaskId): Promise<void>
+  startSyncTask(id: SyncTaskId): Promise<SyncTaskRecord>
+  /**
+   * Read the latest successful or failed synchronization attempt for an article.
+   * @param articleId - Local article identifier.
+   * @returns Recorded outcome and the associated target database, when available.
+   */
+  getArticleSyncStatus(articleId: ArticleId): ArticleSyncStatus
+  listSyncLogsPage(taskId: SyncTaskId, page: number, pageSize: number): SyncLogPage
 }
 
 declare module '@deepseek-ai/cordis' {

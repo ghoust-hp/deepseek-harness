@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { RuleRecord, RuleRevisionRecord, SiteRecord, TaskRecord, SyncTargetSummary, FieldMappingRecord, SyncRunRecord } from '@deepseek-ai/dsh-experimental-site-crawler-contract/types'
+import type { RuleRecord, RuleRevisionRecord, SiteRecord, TaskRecord, TaskRunRecord, SyncTargetSummary, FieldMappingRecord, SyncRunRecord, SyncTaskRecord } from '@deepseek-ai/dsh-experimental-site-crawler-contract/types'
 
 /** Complete dashboard snapshot read consistently within one Host turn. */
 export interface SiteCrawlerSnapshot {
@@ -12,4 +12,6 @@ export interface SiteCrawlerSnapshot {
   readonly syncTargets: readonly SyncTargetSummary[]
   readonly fieldMappings: readonly FieldMappingRecord[]
   readonly syncRuns: readonly SyncRunRecord[]
+  readonly taskRuns: readonly TaskRunRecord[]
+  readonly syncTasks: readonly SyncTaskRecord[]
 }

@@ -4,7 +4,7 @@ import {
   Plus, Pencil, Trash2, FlaskConical, Play, Save, Code2, Table2, Terminal, CheckCircle2, XCircle,
   Loader2, List, FileText, RotateCcw, Copy,
 } from 'lucide-react'
-import { Card, Badge, Button, Field, FilterBar, FilterField, Input, Select, Th, Td, Empty, Modal, cx } from '../ui.tsx'
+import { DestructiveDialog, Card, Badge, Button, Field, FilterBar, FilterField, Input, Select, Th, Td, Empty, Modal, cx } from '../ui.tsx'
 import {
   useStore, now, genListPy, genDetailPy, DEFAULT_DETAIL_FIELDS, FIXED_DETAIL_FIELD_META,
   type Rule, type ListRule, type DetailRule, type DetailField,
@@ -41,7 +41,7 @@ function RuleList({ onNew, onEdit }: { onNew: () => void; onEdit: (r: Rule) => v
     <div className="space-y-4">
       <FilterBar actions={<Button variant="primary" onClick={onNew}><Plus className="size-3.5" /> 新建采集规则</Button>}><FilterField label="采集站点" className="w-56"><Select value={site} onChange={setSite} placeholder="全部站点" options={sites.map((s) => ({ value: s.id, label: s.name }))} /></FilterField></FilterBar>
       <Card className="overflow-hidden">
-        <table className="w-full">
+        <div className="crawler-table-overflow"><table className="w-full">
           <thead className="border-b border-line bg-[#fafbfc]">
             <tr><Th>规则名称</Th><Th>类型</Th><Th>所属站点</Th><Th>规则摘要</Th><Th>Python 测试</Th><Th>更新时间</Th><Th className="text-right">操作</Th></tr>
           </thead>
@@ -65,15 +65,14 @@ function RuleList({ onNew, onEdit }: { onNew: () => void; onEdit: (r: Rule) => v
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
         {!list.length && <Empty text="暂无采集规则" action={<Button variant="primary" onClick={onNew}><Plus className="size-3.5" /> 新建采集规则</Button>} />}
       </Card>
-      <Modal open={!!del} onClose={() => setDel(null)} title="删除规则" width={420}
-        footer={<><Button variant="outline" onClick={() => setDel(null)}>取消</Button><Button variant="danger" onClick={async () => { if (del && await deleteRule(del)) { setDel(null); toastMsg('规则已删除') } }}>确认删除</Button></>}>
-        <p className="text-[13.5px] text-[#4b4f56]">确定删除规则 <b>{del?.name}</b> 吗？
+      <DestructiveDialog open={!!del} onClose={() => setDel(null)} title="删除规则" onConfirm={async () => { if (del && await deleteRule(del)) { setDel(null); toastMsg('规则已删除') } }}>
+        <p>确定删除规则 <b>{del?.name}</b> 吗？
           {del && tasks.some((t) => t.listRuleId === del.id || t.detailRuleId === del.id) && <span className="mt-2 block text-[12.5px] text-[#b36b00]">有采集任务正在引用该规则。</span>}
         </p>
-      </Modal>
+      </DestructiveDialog>
     </div>
   )
 }
@@ -87,7 +86,7 @@ type StepState = {
 const freshStep = (): StepState => ({ ai: 'idle', aiStep: 0, preview: null, error: null, code: null, run: { status: 'idle', lines: [] }, panel: 'preview' })
 
 type ListForm = { id?: string; name: string; source: ListRule['source'] }
-type DetailForm = { id?: string; name: string; sampleUrl: string; fields: DetailField[] }
+type DetailForm = { id?: string; name: string; sampleUrl: string; contentType?: DetailRule['contentType']; fields: DetailField[] }
 
 const emptySource = (url = ''): ListRule['source'] => ({ type: 'click', url, titleRule: '', detailUrlRule: '' })
 
@@ -109,7 +108,7 @@ function Generator({ init, onSaved }: { init: Init; onSaved: () => void }) {
     const lr = editing?.type === 'list' ? editing as ListRule : undefined
     const dr = editing?.type === 'detail' ? editing as DetailRule : undefined
     setLf(lr ? { id: lr.id, name: lr.name, source: structuredClone(lr.source) } : { id: editing?.id, name: `${s.name} 列表`, source: emptySource(s.url) })
-    setDf(dr ? { id: dr.id, name: dr.name, sampleUrl: dr.sampleUrl, fields: DEFAULT_DETAIL_FIELDS.map((f) => ({ ...f })) } : { id: editing?.id, name: `${s.name} 详情`, sampleUrl: '', fields: DEFAULT_DETAIL_FIELDS.map((f) => ({ ...f })) })
+    setDf(dr ? { id: dr.id, name: dr.name, sampleUrl: dr.sampleUrl, contentType: dr.contentType, fields: DEFAULT_DETAIL_FIELDS.map((f) => ({ ...f })) } : { id: editing?.id, name: `${s.name} 详情`, sampleUrl: '', fields: DEFAULT_DETAIL_FIELDS.map((f) => ({ ...f })) })
     setSt({ list: { ...freshStep(), code: lr?.code ?? null, run: lr?.tested ? { status: 'ok', lines: ['上次测试通过'] } : { status: 'idle', lines: [] } }, detail: { ...freshStep(), code: dr?.code ?? null, run: dr?.tested ? { status: 'ok', lines: ['上次测试通过'] } : { status: 'idle', lines: [] } } })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [siteId, init?.ruleId])
@@ -178,15 +177,16 @@ function Generator({ init, onSaved }: { init: Init; onSaved: () => void }) {
     const tested = cur.run.status === 'ok'
     const customCode = cur.code ?? undefined
     if (step === 'list') {
-      if (!lf.name.trim()) return toastMsg('请填写规则名称')
+      if (!lf.name.trim()) return toastMsg('请填写规则名称', 'error')
       const id = lf.id ?? crypto.randomUUID()
       const r: ListRule = { id, siteId, type: 'list', name: lf.name, source: lf.source, tested, updatedAt: now(), code: customCode }
       if (!await saveRule(r)) return
       setLf((f) => ({ ...f, id }))
     } else {
-      if (!df.name.trim()) return toastMsg('请填写规则名称')
+      if (!df.name.trim()) return toastMsg('请填写规则名称', 'error')
       const id = df.id ?? crypto.randomUUID()
-      const r: DetailRule = { id, siteId, type: 'detail', name: df.name, sampleUrl: df.sampleUrl, fields: df.fields, tested, updatedAt: now(), code: customCode }
+      if (!df.contentType) return toastMsg('请选择内容类型', 'error')
+      const r: DetailRule = { id, siteId, type: 'detail', name: df.name, sampleUrl: df.sampleUrl, contentType: df.contentType, fields: df.fields, tested, updatedAt: now(), code: customCode }
       if (!await saveRule(r)) return
       setDf((f) => ({ ...f, id }))
     }
@@ -218,6 +218,7 @@ function Generator({ init, onSaved }: { init: Init; onSaved: () => void }) {
               ) : (
                 <>
                   <Field label="规则名称" required><Input value={df.name} onChange={(v) => setDf({ ...df, name: v })} /></Field>
+                  <Field label="内容类型" required><Select value={df.contentType ?? ''} placeholder="请选择内容类型" onChange={contentType => setDf({ ...df, contentType })} options={[{ value: 'software', label: '软件' }, { value: 'game', label: '游戏' }]} /></Field>
                   <Field label="样例详情页 URL" required>
                     <Input value={df.sampleUrl} onChange={(v) => setDf({ ...df, sampleUrl: v })} mono placeholder={`${site?.url}/app/xxx`} />
                   </Field>
@@ -317,14 +318,14 @@ function Preview({ step, state }: { step: Step; state: StepState }) {
     return (
       <div>
         <div className="flex items-center gap-2 px-5 py-3 text-[12.5px] text-[#1a8a4a]"><CheckCircle2 className="size-3.5" /> 第 1 页解析到 24 条，展示前 {rows.length} 条</div>
-        <table className="w-full">
+        <div className="crawler-table-overflow"><table className="w-full">
           <thead className="border-y border-line bg-[#fafbfc]"><tr><Th>#</Th><Th>标题</Th><Th>详情页地址</Th></tr></thead>
           <tbody className="divide-y divide-line">
             {rows.map((r, i) => (
               <tr key={i}><Td className="text-mute">{i + 1}</Td><Td>{r.title}</Td><Td className="font-mono text-[12px] text-brand">{r.url}</Td></tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       </div>
     )
   }

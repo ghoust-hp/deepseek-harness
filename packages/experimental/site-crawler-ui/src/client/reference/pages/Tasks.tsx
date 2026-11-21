@@ -1,12 +1,15 @@
 // @ts-nocheck — preserved verbatim from the user-supplied Figma export.
 import { useEffect, useState } from 'react'
 import { Plus, Pencil, Pause, Play, RotateCcw, Trash2, Loader2, CheckCircle2, Clock, XCircle, CirclePause, List, FileText, Stamp, AlertTriangle, FolderOpen, Eye, Eraser, ExternalLink, Database } from 'lucide-react'
-import { Card, Badge, Button, Progress, Field, FilterBar, FilterField, Input, Select, Toggle, Modal, Th, Td, Empty, Pagination, cx } from '../ui.tsx'
+import { DestructiveDialog, Card, Badge, Button, Progress, Field, FilterBar, FilterField, Input, Select, Toggle, Modal, Th, Td, Empty, Pagination, cx } from '../ui.tsx'
 import { useStore, now, WM_LABEL, type Article, type Task, type TaskStatus } from '../store.tsx'
 
 const ST: Record<TaskStatus, { l: string; tone: 'gray' | 'blue' | 'green' | 'red' | 'amber'; i: typeof Clock }> = {
   pending: { l: '待执行', tone: 'gray', i: Clock },
   running: { l: '运行中', tone: 'blue', i: Loader2 },
+  pausing: { l: '正在暂停', tone: 'amber', i: Loader2 },
+  cancelling: { l: '正在取消', tone: 'amber', i: Loader2 },
+  cancelled: { l: '已取消', tone: 'gray', i: XCircle },
   paused: { l: '已暂停', tone: 'amber', i: CirclePause },
   failed: { l: '失败', tone: 'red', i: XCircle },
   done: { l: '已完成', tone: 'green', i: CheckCircle2 },
@@ -16,7 +19,7 @@ type Form = { name: string; siteId: string; startPage: string; endPage: string; 
 const blank: Form = { name: '', siteId: '', startPage: '1', endPage: '10', listRuleId: '', detailRuleId: '', storageRoot: '', watermark: true }
 
 export default function Tasks() {
-  const { tasks, saveTask, deleteTask, startTask, pauseTask, sites, rules, siteName, toastMsg, pickDirectory, loadTaskArticlesPage, clearTaskArticles } = useStore()
+  const { tasks, articles, retryTaskImages, saveTask, deleteTask, startTask, pauseTask, sites, rules, siteName, toastMsg, pickDirectory, loadTaskArticlesPage, clearTaskArticles } = useStore()
   const [filter, setFilter] = useState<TaskStatus | 'all'>('all')
   const [open, setOpen] = useState(false)
   const [f, setF] = useState<Form>(blank)
@@ -35,7 +38,7 @@ export default function Tasks() {
     setArticleLoading(true)
     void loadTaskArticlesPage(detailTask.id, articlePage, articlePageSize).then(result => {
       if (result.ok) { setTaskArticles(result.items); setArticleTotal(result.total) }
-      else toastMsg(`加载失败：${result.message}`)
+      else toastMsg(`加载失败：${result.message}`, 'error')
       setArticleLoading(false)
     })
   }, [detailTask?.id, articlePage, articlePageSize])
@@ -86,13 +89,21 @@ export default function Tasks() {
       </FilterBar>
 
       <Card className="overflow-hidden">
-        <table className="w-full">
+        <div className="crawler-table-overflow"><table className="w-full">
           <thead className="border-b border-line bg-[#fafbfc]">
             <tr><Th>任务</Th><Th>采集规则</Th><Th>页码</Th><Th>水印</Th><Th>状态</Th><Th className="w-[180px]">进度</Th><Th className="text-right">操作</Th></tr>
           </thead>
           <tbody className="divide-y divide-line">
             {list.map((t) => {
               const S = ST[t.status]
+              const images = articles.filter(article => article.taskId === t.id).flatMap(article => article.images ?? [])
+              const failedImages = images.filter(image => image.status === 'failed')
+              const downloadedImages = images.filter(image => image.status === 'done').length
+              const hasPendingImages = downloadedImages + failedImages.length < images.length
+              const imageStatus = t.status === 'done' || (t.status === 'running' && t.total > 0 && t.collected >= t.total)
+                ? hasPendingImages ? '图片处理中' : failedImages.length ? '图片处理失败' : null
+                : null
+              const taskBusy = t.status === 'running' || t.status === 'pausing' || t.status === 'cancelling'
               const pct = t.total > 0 ? Math.round((t.collected / t.total) * 100) : 0
               return (
                 <tr key={t.id} className="align-top hover:bg-[#fafbfc]">
@@ -110,7 +121,7 @@ export default function Tasks() {
                   <Td className="tabular-nums text-[#4b4f56]">{t.startPage} – {t.endPage}</Td>
                   <Td>{t.watermark ? <Badge tone="blue"><Stamp className="size-3" /> 是</Badge> : <span className="text-[12.5px] text-mute">否</span>}</Td>
                   <Td>
-                    <Badge tone={S.tone}><S.i className={cx('size-3', t.status === 'running' && 'animate-spin')} /> {S.l}</Badge>
+                    <Badge tone={S.tone}><S.i className={cx('size-3', taskBusy && 'animate-spin')} /> {imageStatus ?? S.l}</Badge>
                     {t.status === 'failed' && t.error && <div className="mt-1.5 flex max-w-[200px] items-start gap-1 text-[11.5px] leading-snug text-[#c93a32]"><AlertTriangle className="mt-px size-3 shrink-0" />{t.error}</div>}
                     {t.retries > 0 && <div className="mt-1 text-[11.5px] text-mute">已重试 {t.retries} 次</div>}
                   </Td>
@@ -119,7 +130,8 @@ export default function Tasks() {
                       <Progress value={pct} tone={t.status === 'done' ? 'green' : t.status === 'failed' || t.status === 'paused' ? 'amber' : 'brand'} />
                       <span className="w-9 text-right text-[12px] text-mute tabular-nums">{pct}%</span>
                     </div>
-                    <div className="mt-1 text-[11.5px] text-mute tabular-nums">{t.collected} / {t.total} 条</div>
+                    <div className="mt-1 text-[11.5px] text-mute tabular-nums">正文 {t.collected} / {t.total} 条</div>
+                    {images.length > 0 && <div className="mt-1 text-[11.5px] text-mute">图片 {downloadedImages} / {images.length} 张{failedImages.length > 0 && <> · {failedImages.length} 失败 <Button variant="ghost" title={failedImages[0]?.error} onClick={() => void retryTaskImages(t.id)}>重试图片</Button></>}</div>}
                   </Td>
                   <Td className="text-right">
                     <div className="flex justify-end gap-1">
@@ -127,18 +139,18 @@ export default function Tasks() {
                       {t.status === 'running' && <Button variant="outline" className="h-7 px-2.5" onClick={() => pauseTask(t)}><Pause className="size-3.5" /> 暂停</Button>}
                       {t.status === 'paused' && <Button variant="outline" className="h-7 px-2.5" onClick={() => startTask(t)}><Play className="size-3.5" /> 继续</Button>}
                       {t.status === 'failed' && <Button variant="outline" className="h-7 px-2.5" onClick={() => startTask(t)}><RotateCcw className="size-3.5" /> 失败重试</Button>}
-                      {t.status !== 'running' && <Button variant="ghost" className="h-7 w-7 px-0" title="编辑任务" onClick={() => { setEditing(t); setF({ name: t.name, siteId: t.siteId, startPage: String(t.startPage), endPage: String(t.endPage), listRuleId: t.listRuleId, detailRuleId: t.detailRuleId, storageRoot: t.storageRoot, watermark: t.watermark }); setOpen(true) }}><Pencil className="size-3.5" /></Button>}
-                      <Button variant="ghost" className="h-7 w-7 px-0 text-[#c93a32] hover:bg-[#fdf4f3]" title="删除任务" disabled={t.status === 'running'} onClick={() => setDel(t)}><Trash2 className="size-3.5" /></Button>
+                      {!taskBusy && <Button variant="ghost" className="h-7 w-7 px-0" title="编辑任务" onClick={() => { setEditing(t); setF({ name: t.name, siteId: t.siteId, startPage: String(t.startPage), endPage: String(t.endPage), listRuleId: t.listRuleId, detailRuleId: t.detailRuleId, storageRoot: t.storageRoot, watermark: t.watermark }); setOpen(true) }}><Pencil className="size-3.5" /></Button>}
+                      <Button variant="ghost" className="h-7 w-7 px-0 text-[#c93a32] hover:bg-[#fdf4f3]" title="删除任务" disabled={taskBusy} onClick={() => setDel(t)}><Trash2 className="size-3.5" /></Button>
                       <span className="mx-0.5 h-5 w-px self-center bg-line" />
                       <Button variant="ghost" className="h-7 px-2" onClick={() => { setDetailTask(t); setArticlePage(1) }}><Eye className="size-3.5" /> 详情</Button>
-                      <Button variant="ghost" className="h-7 px-2 text-[#c17600]" disabled={t.status === 'running'} onClick={() => setClearTask(t)}><Eraser className="size-3.5" /> 清空</Button>
+                      <Button variant="ghost" className="h-7 px-2 text-[#c17600]" disabled={taskBusy} onClick={() => setClearTask(t)}><Eraser className="size-3.5" /> 清空</Button>
                     </div>
                   </Td>
                 </tr>
               )
             })}
           </tbody>
-        </table>
+        </table></div>
         {!list.length && <Empty text="没有符合条件的任务" />}
       </Card>
 
@@ -163,7 +175,7 @@ export default function Tasks() {
                   const path = await pickDirectory()
                   if (path) setF({ ...f, storageRoot: path })
                 } catch (error) {
-                  toastMsg(error instanceof Error ? error.message : '本地目录选择失败')
+                  toastMsg(error instanceof Error ? error.message : '本地目录选择失败', 'error')
                 }
               }}><FolderOpen className="size-3.5" /> 选择目录</Button>
             </div>
@@ -197,10 +209,9 @@ export default function Tasks() {
         </div>
       </Modal>
 
-      <Modal open={!!del} onClose={() => setDel(null)} title="删除任务" width={420}
-        footer={<><Button variant="outline" onClick={() => setDel(null)}>取消</Button><Button variant="danger" onClick={async () => { if (del && await deleteTask(del)) { setDel(null); toastMsg('任务已删除') } }}>确认删除</Button></>}>
-        <p className="text-[13.5px] text-[#4b4f56]">确定删除任务 <b>{del?.name}</b> 吗？已采集的资源不会被删除。</p>
-      </Modal>
+      <DestructiveDialog open={!!del} onClose={() => setDel(null)} title="删除任务" onConfirm={async () => { if (del && await deleteTask(del)) { setDel(null); toastMsg('任务已删除') } }}>
+        <p>确定删除任务 <b>{del?.name}</b> 吗？已采集的资源不会被删除。</p>
+      </DestructiveDialog>
 
       <Modal open={!!detailTask} onClose={() => setDetailTask(null)} title="任务采集详情" width={1120}
         footer={<Button variant="outline" onClick={() => setDetailTask(null)}>关闭</Button>}>
@@ -221,10 +232,9 @@ export default function Tasks() {
         </div>
       </Modal>
 
-      <Modal open={!!clearTask} onClose={() => setClearTask(null)} title="清空任务采集数据" width={440}
-        footer={<><Button variant="outline" onClick={() => setClearTask(null)}>取消</Button><Button variant="danger" onClick={async () => { if (clearTask && await clearTaskArticles(clearTask.id)) setClearTask(null) }}><Eraser className="size-3.5" /> 确认清空</Button></>}>
-        <p className="text-[13.5px] leading-relaxed text-[#4b4f56]">确定清空任务 <b>{clearTask?.name}</b> 的全部采集数据吗？对应的本地缩略图和介绍组图也会删除。图片删除失败不会阻止内容数据清空。</p>
-      </Modal>
+      <DestructiveDialog open={!!clearTask} onClose={() => setClearTask(null)} title="清空任务采集数据" onConfirm={async () => { if (clearTask && await clearTaskArticles(clearTask.id)) setClearTask(null) }} confirmLabel="确认清空">
+        <p>确定清空任务 <b>{clearTask?.name}</b> 的全部采集数据吗？对应的本地缩略图和介绍组图也会删除。图片删除失败不会阻止内容数据清空。</p>
+      </DestructiveDialog>
     </div>
   )
 }

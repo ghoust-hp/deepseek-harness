@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react'
 
 /** Pages exposed below the site-crawler sidebar entry. */
-export type CrawlerPageId = 'overview' | 'sites' | 'rules' | 'tasks' | 'storage' | 'rewrite' | 'sources' | 'sync' | 'settings'
+export type CrawlerPageId = 'query' | 'overview' | 'sites' | 'rules' | 'tasks' | 'storage' | 'rewrite' | 'sources' | 'sync' | 'settings'
 
 let currentPage: CrawlerPageId = 'overview'
 const listeners = new Set<() => void>()

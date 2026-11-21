@@ -16,6 +16,7 @@ const ITEMS: readonly { readonly id: CrawlerPageId; readonly label: string; read
   { id: 'rewrite', label: 'AI 仿写', icon: Bot, separated: true },
   { id: 'sources', label: '数据源配置', icon: Database },
   { id: 'sync', label: '数据同步', icon: DatabaseZap },
+  { id: 'query', label: '数据查询', icon: Database },
   { id: 'settings', label: '设置', icon: Settings },
 ]
 

@@ -1,96 +1,208 @@
 // @ts-nocheck — preserved verbatim from the user-supplied Figma export.
-import { useState } from 'react'
-import { Plus, Trash2, CheckCircle2, XCircle, Loader2, Zap, Upload, Star, Save } from 'lucide-react'
-import { Card, CardHead, Badge, Button, Field, Input, Textarea, Select, Toggle, Segmented, Modal, Th, Td, Empty, cx } from '../ui.tsx'
+import { useEffect, useId, useState } from 'react'
+import { crawlerSystemSettingsSchema } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { CircleHelp, Plus, Trash2, CheckCircle2, XCircle, Loader2, Zap, Upload } from 'lucide-react'
+import { DestructiveDialog, useDestructiveAction, Card, CardHead, Badge, Button, Field, FilterBar, FilterField, Input, Pagination, Textarea, Select, Toggle, Segmented, Modal, Th, Td, Empty, cx } from '../ui.tsx'
 import { useStore, uid, now, type Proxy } from '../store.tsx'
 
 export default function Settings({ tab }: { tab: number }) {
-  if (tab === 0) return <Prompts />
-  return <Proxies />
+  const { promptSettings, promptError } = useStore()
+  if (tab === 0) return promptSettings ? <Prompts /> : <Empty text={promptError ? `提示词读取失败：${promptError}` : '正在读取提示词…'} />
+  if (tab === 1) return <Proxies />
+  return <div className="space-y-4"><CollectedData /><SystemParameters /></div>
+}
+
+function ParameterHelp({ label, children }: { label: string; children: string }) {
+  const id = useId()
+  return <span className="crawler-parameter-help">
+    <button type="button" aria-label={label + '说明'} aria-describedby={id}><CircleHelp size={16} /></button>
+    <span id={id} role="tooltip">{children}</span>
+  </span>
+}
+
+function SystemParameters() {
+  const { getSystemSettings, saveSystemSettings, toastMsg } = useStore()
+  const [interval, setInterval] = useState('')
+  const [timeout, setTimeout] = useState('')
+  const [detail, setDetail] = useState('0')
+  const [images, setImages] = useState('0')
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState('')
+  const checked = crawlerSystemSettingsSchema.safeParse({ requestIntervalSeconds: Number(interval), requestTimeoutSeconds: Number(timeout), detailConcurrency: Number(detail), imageConcurrency: Number(images) })
+
+  useEffect(() => {
+    let active = true
+    void getSystemSettings().then(result => {
+      if (!active) return
+      if (result.ok) {
+        setInterval(String(result.value.requestIntervalSeconds))
+        setTimeout(String(result.value.requestTimeoutSeconds))
+        setDetail(String(result.value.detailConcurrency))
+        setImages(String(result.value.imageConcurrency))
+      } else setError(result.error.message)
+    }).catch(failure => {
+      if (active) setError(String(failure))
+    }).finally(() => {
+      if (active) setBusy(false)
+    })
+    return () => { active = false }
+  }, [])
+
+  const save = async () => {
+    if (busy || !checked.success) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = await saveSystemSettings(checked.data)
+      if (!result.ok) setError(result.error.message)
+      else toastMsg('系统配置已保存')
+    } catch (failure) {
+      setError(String(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <Card>
+    <CardHead title="参数配置" />
+    <form className="crawler-settings-form" onSubmit={event => { event.preventDefault(); void save() }}>
+      <div className="crawler-settings-row">
+        <div className="crawler-settings-label">
+          <label htmlFor="crawler-request-interval">请求间隔</label>
+          <ParameterHelp label="请求间隔">同一站点的页面请求间隔。默认 2 秒，填 -1 取消间隔，或填写 0.1–60 秒。</ParameterHelp>
+        </div>
+        <div className="crawler-settings-value">
+          <Input id="crawler-request-interval" type="number" step="any" value={interval} onChange={setInterval} disabled={busy} />
+          <span>秒</span>
+        </div>
+      </div>
+      <div className="crawler-settings-row">
+        <div className="crawler-settings-label">
+          <label htmlFor="crawler-request-timeout">请求超时</label>
+          <ParameterHelp label="请求超时">单次请求允许等待的时间。默认 30 秒，可设置为 5–300 秒。</ParameterHelp>
+        </div>
+        <div className="crawler-settings-value">
+          <Input id="crawler-request-timeout" type="number" value={timeout} onChange={setTimeout} disabled={busy} />
+          <span>秒</span>
+        </div>
+      </div>
+      {[
+        { id: 'detail', label: '详情采集并发', limit: 6, value: detail, change: setDetail },
+        { id: 'images', label: '图片下载并发', limit: 4, value: images, change: setImages },
+      ].map(parameter => <div key={parameter.id} className="crawler-settings-row">
+        <div className="crawler-settings-label">
+          <label htmlFor={`crawler-concurrency-${parameter.id}`}>{parameter.label}</label>
+          <ParameterHelp label={parameter.label}>{`全局并发上限。填 0 按电脑可用核心数自动设置，也可填 1–${parameter.limit}。`}</ParameterHelp>
+        </div>
+        <div className="crawler-settings-value">
+          <Input id={`crawler-concurrency-${parameter.id}`} type="number" value={parameter.value} onChange={parameter.change} disabled={busy} />
+          <span>{parameter.value === '0' ? '自动' : '个'}</span>
+        </div>
+      </div>)}
+      {error && <p role="alert" className="text-[#c93a32]">{error}</p>}
+      <div className="crawler-settings-actions"><Button variant="primary" disabled={busy || !checked.success}>保存</Button></div>
+    </form>
+  </Card>
+}
+
+function CollectedData() {
+  const { clearCollectedData, toastMsg } = useStore()
+  const [open, setOpen] = useState(false)
+  const clear = async () => {
+    const result = await clearCollectedData()
+    if (!result.ok) throw new Error(result.message)
+    setOpen(false)
+    toastMsg('采集数据已清空')
+  }
+
+  return <Card>
+    <CardHead title="采集数据" desc="清空本地采集任务、采集结果和同步记录"
+      right={<Button variant="danger" onClick={() => setOpen(true)}><Trash2 className="size-3.5" /> 一键清空数据</Button>} />
+    <DestructiveDialog open={open} onClose={() => setOpen(false)} title="清空采集数据" confirmLabel="确认清空" onConfirm={clear}>
+      <div className="space-y-3">
+        <p>此操作将永久删除本地采集任务、采集结果、下载记录、同步任务和同步日志。</p>
+        <p>站点配置、采集规则、数据源和字段映射将保留。已下载的文件及已写入目标数据库的数据也将保留。</p>
+      </div>
+    </DestructiveDialog>
+  </Card>
 }
 
 /* ---------- Rewrite prompts ---------- */
 const CONTENT_VARIABLE = '{content}'
 
+const promptTypes = [{ value: 'software', label: '软件' }, { value: 'game', label: '游戏' }]
+const blankPrompt = () => ({ id: '', name: '', type: 'software', content: CONTENT_VARIABLE, createdAt: '' })
+
 function Prompts() {
-  const { prompts, setPrompts, activePrompt, setActivePrompt, articles, toastMsg } = useStore()
-  const sorted = [...prompts].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-  const [selId, setSelId] = useState(activePrompt)
-  const sel = prompts.find((p) => p.id === selId) ?? sorted[0]
-  const [creating, setCreating] = useState(false)
-  const [draft, setDraft] = useState({ name: sel.name, content: sel.content, note: sel.note })
-  const dirty = creating || draft.name !== sel.name || draft.content !== sel.content || draft.note !== sel.note
-
-  const choose = (id: string) => {
-    const p = prompts.find((x) => x.id === id)!
-    setSelId(id)
-    setCreating(false)
-    setDraft({ name: p.name, content: p.content, note: p.note })
-  }
-  const startCreate = () => {
-    setCreating(true)
-    setSelId('')
-    setDraft({ name: '', content: `请根据以下原始内容进行仿写：\n\n${CONTENT_VARIABLE}`, note: '' })
-  }
-  const save = () => {
-    if (!draft.content.includes(CONTENT_VARIABLE)) return toastMsg('提示词内容必须包含 {content}')
-    if (creating) {
-      const p = { id: uid('p'), name: draft.name.trim(), content: draft.content, note: draft.note.trim(), createdAt: now() }
-      setPrompts((ps) => [...ps, p])
-      setSelId(p.id)
-      setCreating(false)
-    } else {
-      setPrompts((ps) => ps.map((p) => p.id === sel.id ? { ...p, name: draft.name.trim(), content: draft.content, note: draft.note.trim() } : p))
-    }
-    toastMsg('提示词已保存')
-  }
-  const usage = (name: string) => articles.filter((a) => a.promptVersion === name).length
-
-  return (
-    <div className="grid grid-cols-[300px_1fr] gap-4">
-      <Card className="self-start">
-        <CardHead title="仿写提示词" desc="仿写时可选择任意提示词" right={<Button variant="primary" onClick={startCreate}><Plus className="size-3.5" /> 新增</Button>} />
-        <div className="p-1.5">
-          {sorted.map((p) => (
-            <button key={p.id} onClick={() => choose(p.id)} className={cx('w-full rounded-lg px-3 py-2.5 text-left', p.id === selId ? 'bg-[#f0f3ff]' : 'hover:bg-[#f7f7f8]')}>
-              <div className="flex items-center gap-2">
-                <span className="text-[13px] font-medium">{p.name}</span>
-                {p.id === activePrompt && <Badge tone="blue"><Star className="size-3" /> 当前使用</Badge>}
-                <span className="ml-auto text-[11.5px] text-mute tabular-nums">{p.createdAt.slice(5)}</span>
-              </div>
-              <div className="mt-0.5 truncate text-[11.5px] text-mute">{p.note || '暂无说明'}{usage(p.name) ? ` · 已用于 ${usage(p.name)} 篇` : ''}</div>
-            </button>
-          ))}
-        </div>
-      </Card>
-
-      <Card className="self-start">
-        <CardHead
-          title={<span className="flex items-center gap-2">{creating ? '新增提示词' : `编辑 · ${sel.name}`}{dirty && <Badge tone="amber">未保存</Badge>}</span>}
-          right={
-            <div className="flex gap-2">
-              {!creating && sel.id !== activePrompt && <Button variant="outline" onClick={() => { setActivePrompt(sel.id); toastMsg(`已将“${sel.name}”设为当前提示词`) }}><Star className="size-3.5" /> 设为当前</Button>}
-              {!creating && sel.id !== activePrompt && <Button variant="danger" onClick={() => { setPrompts((ps) => ps.filter((p) => p.id !== sel.id)); choose(activePrompt); toastMsg(`已删除“${sel.name}”`) }}><Trash2 className="size-3.5" /></Button>}
-            </div>
-          }
-        />
-        <div className="space-y-4 p-5">
-          <Field label="模板名称"><Input value={draft.name} onChange={(v) => setDraft({ ...draft, name: v })} /></Field>
-          <Field label="提示词内容" hint="仿写时会用采集数据的 content 字段替换 {content}">
-            <div className="mb-2 flex flex-wrap gap-1.5">
-              <button type="button" onClick={() => setDraft({ ...draft, content: draft.content + CONTENT_VARIABLE })} className="rounded-md bg-[#eef1ff] px-2 py-0.5 font-mono text-[11.5px] text-brand hover:bg-[#e2e7ff]">{CONTENT_VARIABLE}</button>
-            </div>
-            <Textarea mono rows={14} value={draft.content} onChange={(v) => setDraft({ ...draft, content: v })} />
-          </Field>
-          <Field label="说明"><Input value={draft.note} onChange={(v) => setDraft({ ...draft, note: v })} placeholder="可选" /></Field>
-          <div className="flex justify-end gap-2 border-t border-line pt-4">
-            <Button variant="ghost" disabled={!dirty} onClick={() => choose(activePrompt)}>取消</Button>
-            <Button variant="primary" disabled={!dirty || !draft.name.trim() || !draft.content.trim()} onClick={save}><Save className="size-3.5" /> 保存</Button>
-          </div>
-        </div>
-      </Card>
-    </div>
+  const { prompts, savePromptSettings, toastMsg } = useStore()
+  const [confirmDeletion, deletionDialog] = useDestructiveAction()
+  const [keyword, setKeyword] = useState('')
+  const [type, setType] = useState('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(10)
+  const [draft, setDraft] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const filtered = [...prompts].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).filter(prompt =>
+    (!type || prompt.type === type) &&
+    prompt.name.toLowerCase().includes(keyword.trim().toLowerCase()),
   )
+  const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)))
+  const items = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+
+  const persist = async (records) => {
+    if (saving) return false
+    setSaving(true)
+    try { return await savePromptSettings(records) }
+    finally { setSaving(false) }
+  }
+
+  const save = async () => {
+    if (!draft || !draft.name.trim()) return
+    if (!draft.content.includes(CONTENT_VARIABLE)) return toastMsg('提示词内容必须包含 {content}', 'error')
+    const entry = { ...draft, name: draft.name.trim(), id: draft.id || crypto.randomUUID(), createdAt: draft.createdAt || now() }
+    const records = draft.id ? prompts.map(prompt => prompt.id === draft.id ? entry : prompt) : [...prompts, entry]
+    if (await persist(records)) {
+      setDraft(null)
+      if (!draft.id) { setKeyword(''); setType(''); setPage(1) }
+      toastMsg('提示词已保存')
+    }
+  }
+
+  const remove = async prompt => {
+    const remaining = prompts.filter(item => item.id !== prompt.id)
+    if (!await persist(remaining)) throw new Error('提示词删除失败，请重试')
+    toastMsg('提示词已删除')
+  }
+
+  return <div className="crawler-prompt-page">
+      {deletionDialog}
+    <FilterBar actions={<Button variant="primary" onClick={() => setDraft(blankPrompt())}><Plus className="size-3.5" /> 新增提示词</Button>}>
+      <FilterField label="关键词"><Input value={keyword} onChange={value => { setKeyword(value); setPage(1) }} placeholder="搜索标题" /></FilterField>
+      <FilterField label="类型" className="w-36"><Select value={type} onChange={value => { setType(value); setPage(1) }} options={promptTypes} placeholder="全部类型" /></FilterField>
+    </FilterBar>
+    <div className="crawler-prompt-scroll">
+      {items.length ? <div className="crawler-prompt-grid">{items.map(prompt => <Card key={prompt.id} className="min-w-0 p-4">
+        <div className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate font-medium" title={prompt.name}>{prompt.name}</span>
+          <Badge>{prompt.type === 'game' ? '游戏' : '软件'}</Badge>
+        </div>
+        <div className="mt-3 whitespace-nowrap text-[12px] text-mute">创建时间 {prompt.createdAt}</div>
+        <div className="mt-3 flex flex-wrap justify-end gap-2 border-t border-line pt-3">
+          <Button disabled={saving} variant="outline" onClick={() => setDraft({ ...prompt })}>编辑</Button>
+          <Button disabled={saving} variant="danger" onClick={() => confirmDeletion({ title: '删除提示词', children: `确定删除提示词“${prompt.name}”吗？`, onConfirm: () => remove(prompt) })}><Trash2 className="size-3.5" /> 删除</Button>
+        </div>
+      </Card>)}</div> : <Empty text={prompts.length ? '没有符合条件的提示词' : '暂无提示词'} />}
+    </div>
+    <Card className="px-4 py-3"><Pagination page={currentPage} pageSize={pageSize} total={filtered.length} onPageChange={setPage} onPageSizeChange={size => { setPageSize(size); setPage(1) }} /></Card>
+    {draft && <Modal open onClose={() => { if (!saving) setDraft(null) }} title={draft.id ? '编辑提示词' : '新增提示词'} width={640}
+      footer={<><Button variant="outline" disabled={saving} onClick={() => setDraft(null)}>取消</Button><Button variant="primary" disabled={saving || !draft.name.trim()} onClick={() => void save()}>保存</Button></>}>
+      <div className="space-y-4">
+        <Field label="标题" required><Input value={draft.name} onChange={name => setDraft({ ...draft, name })} /></Field>
+        <Field label="类型" required><Select value={draft.type} onChange={type => setDraft({ ...draft, type })} options={promptTypes} /></Field>
+        <Field label="提示词内容" required hint="使用 {content} 作为原文占位符"><Textarea rows={10} value={draft.content} onChange={content => setDraft({ ...draft, content })} /></Field>
+      </div>
+    </Modal>}
+  </div>
 }
 
 /* ---------- Proxies ---------- */
@@ -98,6 +210,7 @@ const PROTOCOLS = ['HTTP', 'HTTPS', 'SOCKS5'] as const
 
 function Proxies() {
   const { proxies, setProxies, toastMsg } = useStore()
+  const [confirmDeletion, deletionDialog] = useDestructiveAction()
   const [enabled, setEnabled] = useState(true)
   const [mode, setMode] = useState<'req' | 'task' | 'fail'>('req')
   const [form, setForm] = useState({ protocol: 'HTTP' as Proxy['protocol'], host: '', port: '', user: '', pass: '' })
@@ -126,7 +239,7 @@ function Proxies() {
       const m = l.match(/^(https?|socks5):\/\/(?:([^:@]+)(?::[^@]*)?@)?([\w.-]+):(\d{2,5})$/i)
       if (m) parsed.push({ id: uid('x'), protocol: m[1].toUpperCase() as Proxy['protocol'], user: m[2] ?? '', host: m[3], port: m[4], enabled: true, status: 'unknown' })
     })
-    if (!parsed.length) return toastMsg('没有识别到有效的代理地址')
+    if (!parsed.length) return toastMsg('没有识别到有效的代理地址', 'error')
     setProxies((ps) => [...ps, ...parsed])
     setImportOpen(false)
     setBulk('')
@@ -136,6 +249,7 @@ function Proxies() {
 
   return (
     <div className="space-y-4">
+      {deletionDialog}
       <Card className="grid grid-cols-[1fr_auto_auto] items-center gap-8 px-5 py-4">
         <div className="flex items-center gap-3">
           <Toggle on={enabled} onChange={setEnabled} />
@@ -156,7 +270,7 @@ function Proxies() {
           <div className="text-[14px] font-semibold">代理列表</div>
           <Button variant="ghost" onClick={() => setImportOpen(true)}><Upload className="size-3.5" /> 批量导入</Button>
         </div>
-        <table className="w-full">
+        <div className="crawler-table-overflow"><table className="w-full">
           <thead className="border-b border-line bg-[#fafbfc]"><tr><Th>协议</Th><Th>地址</Th><Th>认证</Th><Th>状态</Th><Th>启用</Th><Th className="text-right">操作</Th></tr></thead>
           <tbody className="divide-y divide-line">
             {proxies.map((p) => (
@@ -174,13 +288,13 @@ function Proxies() {
                 <Td className="text-right">
                   <div className="flex justify-end gap-1">
                     <Button variant="ghost" className="h-7 px-2" disabled={p.status === 'testing'} onClick={() => test(p.id)}><Zap className="size-3.5" /> 检测</Button>
-                    <Button variant="ghost" className="h-7 px-2 text-[#c93a32] hover:bg-[#fdf4f3]" onClick={() => setProxies((ps) => ps.filter((x) => x.id !== p.id))}><Trash2 className="size-3.5" /></Button>
+                    <Button variant="ghost" className="h-7 px-2 text-[#c93a32] hover:bg-[#fdf4f3]" onClick={() => confirmDeletion({ title: '删除代理', children: `确定删除代理 ${p.host}:${p.port} 吗？`, onConfirm: () => setProxies(ps => ps.filter(x => x.id !== p.id)) })}><Trash2 className="size-3.5" /></Button>
                   </div>
                 </Td>
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
         {!proxies.length && <Empty text="还没有代理 IP" />}
         <div className="grid grid-cols-[110px_1fr_100px_1fr_1fr_auto] items-end gap-2 border-t border-line bg-[#fafbfc] px-5 py-3.5">
           <Field label="协议"><Select value={form.protocol} onChange={(v) => setForm({ ...form, protocol: v as Proxy['protocol'] })} options={PROTOCOLS.map((p) => ({ value: p, label: p }))} /></Field>

@@ -8,8 +8,8 @@ describe('SiteCrawlerRemote', () => {
     const service = new SiteCrawlerRemote(new Context())
     expect(remoteMethods(service).map(method => method.method)).toEqual([
       'snapshot', 'listRulesPage', 'saveSite', 'deleteSite', 'saveRule', 'saveRuleConfiguration', 'saveRuleRevision', 'deleteRule', 'saveTask', 'deleteTask',
-      'testRule', 'testListSource', 'testDetailSource', 'runPythonRule', 'startTask', 'pauseTask', 'cancelTask', 'articlesFor', 'listArticlesPage', 'listTaskArticlesPage', 'deleteArticles', 'deleteArticlesWithImages', 'clearTaskArticles', 'saveArticleRewrite', 'listResourcesPage',
-      'saveSyncTarget', 'deleteSyncTarget', 'testSyncTarget', 'listMysqlColumns', 'saveFieldMapping', 'deleteFieldMapping', 'syncArticles',
+      'testRule', 'testListSource', 'testDetailSource', 'runPythonRule', 'startTask', 'pauseTask', 'cancelTask', 'articlesFor', 'listArticlesPage', 'listTaskArticlesPage', 'listRunArticles', 'deleteArticles', 'deleteArticlesWithImages', 'clearCollectedData', 'clearTaskArticles', 'rewriteArticle', 'listResourcesPage', 'deleteResource', 'openResourceDirectory', 'readResourceImage',
+      'saveSyncTarget', 'deleteSyncTarget', 'testSyncTarget', 'listMysqlColumns', 'saveFieldMapping', 'deleteFieldMapping', 'syncArticles', 'getOverview', 'retryTaskImages', 'getSystemSettings', 'saveSystemSettings', 'queryLocalData', 'readRewritePrompts', 'saveRewritePrompts', 'listMysqlCategories', 'saveSyncTask', 'deleteSyncTask', 'startSyncTask', 'getArticleSyncStatus', 'listSyncLogsPage',
     ])
   })
 })

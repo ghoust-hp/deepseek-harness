@@ -1,15 +1,18 @@
 /** Authenticated Remote surface for the site-crawler business capability. */
+import { z } from 'zod'
+import type { RewritePromptSettings } from '@deepseek-ai/dsh-experimental-site-crawler-contract/types'
+import { crawlerSystemSettingsSchema, rewritePromptSettingsSchema } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type {
   DetailSourceTestRequest, DetailSourceTestResult, ListSourceTestRequest, ListSourceTestResult, PythonRuleRunRequest, PythonRuleRunResult, RuleRecord, RuleRevisionRecord, RuleTestRequest, RuleTestResult,
-  ArticleId, SiteId, SiteRecord, TaskId, TaskRecord,
+  ArticleId, ResourceId, SiteId, SiteRecord, TaskId, TaskRecord, TaskRunId,
   RuleId,
-  SyncTargetId, FieldMappingId, SyncTargetRecord, FieldMappingRecord,
-  ArticleDeleteResult, ArticlePage, ArticleRecord, MysqlColumn, ResourcePage, RulePage, SyncResult, SyncTargetSummary,
+  SyncTargetId, FieldMappingId, SyncTargetRecord, FieldMappingRecord, SyncTaskId, SyncTaskRecord,
+  CrawlerSystemSettings, CrawlerOverview, LocalQueryResult, ArticleSyncStatus, ArticleDeleteResult, ArticlePage, ArticleRecord, MysqlCategory, MysqlColumn, ResourcePage, RulePage, SyncLogPage, SyncResult, SyncTargetSummary,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract/types'
 import type { SiteCrawlerSnapshot } from './types.ts'
-import { detailSourceTestRequestSchema, fieldMappingRecordSchema, listSourceTestRequestSchema, pythonRuleRunRequestSchema, ruleRecordSchema, ruleRevisionRecordSchema, ruleTestRequestSchema, siteRecordSchema, syncTargetRecordSchema, taskRecordSchema } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { detailSourceTestRequestSchema, fieldMappingRecordSchema, listSourceTestRequestSchema, pythonRuleRunRequestSchema, ruleRecordSchema, ruleRevisionRecordSchema, ruleTestRequestSchema, siteRecordSchema, syncTargetRecordSchema, syncTaskRecordSchema, taskRecordSchema } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 
 export type { SiteCrawlerSnapshot } from './types.ts'
 
@@ -28,6 +31,7 @@ export class SiteCrawlerRemote extends TypertRemoteService {
       ruleRevisions: this.ctx.siteCrawler.listRuleRevisions(), tasks: this.ctx.siteCrawler.listTasks(),
       resources: this.ctx.siteCrawler.listResources(), articles: this.ctx.siteCrawler.listArticles(),
       syncTargets: this.ctx.siteCrawler.listSyncTargets(), fieldMappings: this.ctx.siteCrawler.listFieldMappings(), syncRuns: this.ctx.siteCrawler.listSyncRuns(),
+      taskRuns: this.ctx.siteCrawler.listTaskRuns(), syncTasks: this.ctx.siteCrawler.listSyncTasks(),
     }
   }
 
@@ -128,6 +132,9 @@ export class SiteCrawlerRemote extends TypertRemoteService {
   /** @returns one page of articles collected by a task. */
   @Remote listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number): ArticlePage { return this.ctx.siteCrawler.listTaskArticlesPage(taskId, page, pageSize) }
 
+  /** @returns all articles associated with one collection run, including legacy resource-linked records. */
+  @Remote listRunArticles(runId: TaskRunId): readonly ArticleRecord[] { return this.ctx.siteCrawler.listRunArticles(runId) }
+
   /** @returns the number of deleted persisted articles. */
   @Remote
   deleteArticles(ids: readonly ArticleId[]): Promise<number> { return this.ctx.siteCrawler.deleteArticles(ids) }
@@ -136,16 +143,30 @@ export class SiteCrawlerRemote extends TypertRemoteService {
   @Remote deleteArticlesWithImages(ids: readonly ArticleId[]): Promise<ArticleDeleteResult> { return this.ctx.siteCrawler.deleteArticlesWithImages(ids) }
 
   /** Clear every article collected by one task. */
+  /** Remove persisted collection and synchronization records. */
+  @Remote clearCollectedData(): Promise<void> { return this.ctx.siteCrawler.clearCollectedData() }
   @Remote clearTaskArticles(taskId: TaskId): Promise<ArticleDeleteResult> { return this.ctx.siteCrawler.clearTaskArticles(taskId) }
 
   /** Persist one article's rewrite state and output. */
-  @Remote saveArticleRewrite(id: ArticleId, status: 'raw' | 'rewriting' | 'done', content: string, prompt: string): Promise<ArticleRecord> { return this.ctx.siteCrawler.saveArticleRewrite(id, status, content, prompt) }
+  /** Start a model-backed rewrite for one collected article. */
+  @Remote rewriteArticle(id: ArticleId, promptId: string, contentType: 'software' | 'game'): Promise<ArticleRecord> {
+    return this.ctx.siteCrawler.rewriteArticle(id, z.uuid().parse(promptId), z.enum(['software', 'game']).parse(contentType))
+  }
 
   /** @returns one filtered page of persisted resources. */
   @Remote
   listResourcesPage(page: number, pageSize: number, siteId: SiteId | null, kind: 'image' | 'apk' | 'xapk' | 'json' | null, keyword: string): ResourcePage {
     return this.ctx.siteCrawler.listResourcesPage(page, pageSize, siteId, kind, keyword)
   }
+
+  /** @param id - Local resource to remove. */
+  @Remote deleteResource(id: ResourceId): Promise<void> { return this.ctx.siteCrawler.deleteResource(id) }
+
+  /** @param id - Resource whose containing directory opens in the host file manager. */
+  @Remote openResourceDirectory(id: ResourceId): Promise<void> { return this.ctx.siteCrawler.openResourceDirectory(id) }
+
+  /** @param id - Local image record. @returns The file as an image data URL. */
+  @Remote readResourceImage(id: ResourceId): Promise<string> { return this.ctx.siteCrawler.readResourceImage(id) }
 
   /** Save a MySQL 5.7 target without returning its password. */
   @Remote saveSyncTarget(target: SyncTargetRecord): Promise<SyncTargetSummary> { return this.ctx.siteCrawler.saveSyncTarget(syncTargetRecordSchema.parse(target)) }
@@ -161,6 +182,42 @@ export class SiteCrawlerRemote extends TypertRemoteService {
   @Remote deleteFieldMapping(id: FieldMappingId): Promise<void> { return this.ctx.siteCrawler.deleteFieldMapping(id) }
   /** Synchronize every collected article through the selected target mappings. */
   @Remote syncArticles(targetId: SyncTargetId): Promise<SyncResult> { return this.ctx.siteCrawler.syncArticles(targetId) }
+  /** Return the saved rewrite prompt list and default selection. */
+  /** @param timeZone - IANA time zone from the browser. @returns Current overview statistics. */
+  @Remote getOverview(timeZone: string): CrawlerOverview {
+    return this.ctx.siteCrawler.getOverview(z.string().max(100).parse(timeZone))
+  }
+
+  @Remote retryTaskImages(id: TaskId): Promise<void> { return this.ctx.siteCrawler.retryTaskImages(id) }
+  @Remote getSystemSettings(): CrawlerSystemSettings { return this.ctx.siteCrawler.getSystemSettings() }
+  @Remote saveSystemSettings(settings: CrawlerSystemSettings): Promise<CrawlerSystemSettings> {
+    return this.ctx.siteCrawler.saveSystemSettings(crawlerSystemSettingsSchema.parse(settings))
+  }
+
+  @Remote queryLocalData(sql: string): Promise<LocalQueryResult> { return this.ctx.siteCrawler.queryLocalData(z.string().max(20000).parse(sql)) }
+  @Remote readRewritePrompts(): RewritePromptSettings { return this.ctx.siteCrawler.readRewritePrompts() }
+
+  /** Persist the rewrite prompt list and default selection together. */
+  @Remote saveRewritePrompts(settings: RewritePromptSettings): Promise<RewritePromptSettings> {
+    return this.ctx.siteCrawler.saveRewritePrompts(rewritePromptSettingsSchema.parse(settings))
+  }
+
+  /** Return destination categories from the selected target database. */
+  @Remote listMysqlCategories(targetId: SyncTargetId): Promise<readonly MysqlCategory[]> { return this.ctx.siteCrawler.listMysqlCategories(targetId) }
+  /** Save a synchronization task without starting it. */
+  @Remote saveSyncTask(task: SyncTaskRecord): Promise<SyncTaskRecord> { return this.ctx.siteCrawler.saveSyncTask(syncTaskRecordSchema.parse(task)) }
+  /** Delete a synchronization task and its logs. */
+  @Remote deleteSyncTask(id: SyncTaskId): Promise<void> { return this.ctx.siteCrawler.deleteSyncTask(id) }
+  /** Start one saved synchronization task. */
+  @Remote startSyncTask(id: SyncTaskId): Promise<SyncTaskRecord> { return this.ctx.siteCrawler.startSyncTask(id) }
+  /** Return one page of per-record synchronization logs. */
+  /**
+   * Read the latest synchronization outcome for the article.
+   * @param articleId - Local article identifier.
+   * @returns Recorded outcome and the associated target database.
+   */
+  @Remote getArticleSyncStatus(articleId: ArticleId): ArticleSyncStatus { return this.ctx.siteCrawler.getArticleSyncStatus(articleId) }
+  @Remote listSyncLogsPage(taskId: SyncTaskId, page: number, pageSize: number): SyncLogPage { return this.ctx.siteCrawler.listSyncLogsPage(taskId, page, pageSize) }
 }
 
 export default SiteCrawlerRemote

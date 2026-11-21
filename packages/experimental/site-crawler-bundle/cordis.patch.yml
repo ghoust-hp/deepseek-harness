@@ -23,6 +23,10 @@
 
     - id: site-crawler-host
       name: '@deepseek-ai/dsh-experimental-site-crawler-host'
+      config:
+        queryDatabasePath: !!js dshHomePath('site-crawler/site-crawler.db')
+        rewriteProvider: deepseek-official
+        rewriteModel: deepseek-flash
 
     - id: site-crawler-remote
       name: '@deepseek-ai/dsh-experimental-site-crawler-remote'

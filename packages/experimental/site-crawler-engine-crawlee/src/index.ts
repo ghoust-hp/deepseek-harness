@@ -6,8 +6,9 @@ import { load } from 'cheerio'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {
-  CrawlerEngine, CrawlRule, DetailSourceTestRequest, DetailSourceTestResult, EngineRunRequest, ListSourceTestRequest, ListSourceTestResult, RuleTestRequest, RuleTestResult, SiteRecord, TaskRunId,
+  CrawlerImageJob, CrawlerEngine, CrawlRule, DetailSourceTestRequest, DetailSourceTestResult, EngineRunRequest, ListSourceTestRequest, ListSourceTestResult, RuleTestRequest, RuleTestResult, SiteRecord, TaskRunId,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { applyImageWatermark } from './watermark.ts'
 import { downloadResource } from './downloader.ts'
 import { extractFixedDetailHtml } from './detail-source.ts'
 import { extractDetailHtml, extractListHtml, extractResourceHtml } from './rule-runner.ts'
@@ -150,7 +151,12 @@ export async function fetchHtml(
 
 export class CrawleeEngine implements CrawlerEngine {
   private readonly controllers = new Map<TaskRunId, AbortController>()
-  private nextRequestAt = 0
+  private readonly nextRequestAt = new Map<string, number>()
+  private readonly activeDetails = new Set<string>()
+  private detailConcurrency = 2
+  private activeDetailSlots = 0
+  private readonly waitingDetails = new Set<() => void>()
+  private watermarkTail = Promise.resolve()
   constructor(private readonly config: CrawleeEngineConfig) {}
 
   async testRule(request: RuleTestRequest): Promise<RuleTestResult> {
@@ -162,12 +168,12 @@ export class CrawleeEngine implements CrawlerEngine {
     return { engine: list.engine === 'browser' || detail.engine === 'browser' ? 'browser' : 'http', listItems, detail: extractDetailHtml(detail.html, request.rule) }
   }
 
-  async testListSource(request: ListSourceTestRequest): Promise<ListSourceTestResult> {
+  async testListSource(request: ListSourceTestRequest, signal?: AbortSignal): Promise<ListSourceTestResult> {
     if (request.type !== 'api') throw new Error('点击分页的真实测试尚未接入')
     const rawUrl = request.url.replaceAll('{page}', String(request.page))
     const endpoint = new URL(rawUrl, request.site.baseUrl)
     const policy = { allowedHosts: [...new Set([...request.site.allowedHosts, endpoint.hostname])] }
-    const response = await fetchHtml(endpoint.href, policy, this.config.maxHtmlBytes)
+    const response = await fetchHtml(endpoint.href, policy, this.config.maxHtmlBytes, signal)
     let payload: unknown
     try { payload = JSON.parse(response.html) }
     catch (error) { throw new Error('接口返回的不是有效 JSON', { cause: error }) }
@@ -179,12 +185,58 @@ export class CrawleeEngine implements CrawlerEngine {
     return { fields: extractFixedDetailHtml(response.html, response.finalUrl) }
   }
 
+  /** Apply a new global limit without interrupting active detail requests. */
+  setDetailConcurrency(limit: number): void {
+    this.detailConcurrency = limit
+    this.wakeDetails()
+  }
+
+  private wakeDetails(): void {
+    for (const wake of this.waitingDetails) wake()
+  }
+
+  private async acquireDetail(signal: AbortSignal): Promise<void> {
+    while (this.activeDetailSlots >= this.detailConcurrency) {
+      signal.throwIfAborted()
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => {
+          this.waitingDetails.delete(wake)
+          reject(signal.reason)
+        }
+        const wake = () => {
+          signal.removeEventListener('abort', abort)
+          this.waitingDetails.delete(wake)
+          resolve()
+        }
+        this.waitingDetails.add(wake)
+        signal.addEventListener('abort', abort, { once: true })
+      })
+    }
+    signal.throwIfAborted()
+    this.activeDetailSlots += 1
+  }
+
+  private async watermark(path: string, logo: string, position: NonNullable<SiteRecord['watermarkPosition']>, signal: AbortSignal): Promise<Buffer> {
+    const previous = this.watermarkTail
+    const finished = Promise.withResolvers<void>()
+    this.watermarkTail = finished.promise
+    await previous
+    try {
+      signal.throwIfAborted()
+      return await applyImageWatermark(path, logo, position)
+    } finally {
+      finished.resolve()
+    }
+  }
+
   async run(request: EngineRunRequest): Promise<void> {
     const controller = new AbortController()
     this.controllers.set(request.run.id, controller)
     const stop = (): void => controller.abort(request.signal.reason)
     request.signal.addEventListener('abort', stop, { once: true })
     const policy = policyFor(request.site)
+    const timeoutSeconds = request.requestTimeoutSeconds ?? this.config.navigationTimeoutSeconds
+    const requestSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutSeconds * 1000)])
     const assetRoot = request.task.storageRoot || this.config.assetRoot
     if (!isAbsolute(assetRoot)) throw new Error('采集存放地点必须是绝对路径')
     try {
@@ -192,95 +244,107 @@ export class CrawleeEngine implements CrawlerEngine {
         if (controller.signal.aborted) throw controller.signal.reason ?? new Error('Crawler run was cancelled')
         const listUrl = new URL(request.rule.list.urlTemplate.replace('{page}', String(page)), request.site.baseUrl).href
         const generatedRule = request.rule.list.itemSelector === '__list_rule__'
-        const listPage = generatedRule ? null : await this.loadHtml(listUrl, request.rule, request.site, controller.signal)
+        const listPage = generatedRule ? null : await this.loadHtml(listUrl, request.rule, request.site, controller.signal, timeoutSeconds, request.requestIntervalSeconds)
         const items = generatedRule
-          ? (await this.testListSource({ site: request.site, type: request.rule.mode === 'browser' ? 'click' : 'api', url: request.rule.list.urlTemplate, page })).items.map(item => ({ title: item.title, link: item.url }))
+          ? (await this.loadApiList(listUrl, request, requestSignal)).items.map(item => ({ title: item.title, link: item.url }))
           : extractListHtml(listPage!.html, request.rule)
         if (items.length === 0) throw new Error(`List rule extracted no items from page ${page}`)
         await request.onProgress(items.length, 0, 0)
-        for (const item of items) {
-          if (controller.signal.aborted) throw controller.signal.reason ?? new Error('Crawler run was cancelled')
-          const link = item.link
-          if (typeof link !== 'string') continue
-          const sourceUrl = new URL(link, listPage?.finalUrl ?? listUrl).href
-          if (request.shouldSkipArticle(sourceUrl)) { await request.onProgress(0, 1, 1); continue }
-          const detailPage = await this.loadHtml(sourceUrl, request.rule, request.site, controller.signal)
-          const extractedFields = Object.hasOwn(request.rule.detail.fields, 'byteType')
-            ? extractFixedDetailHtml(detailPage.html, detailPage.finalUrl)
-            : extractDetailHtml(detailPage.html, request.rule)
-          const fields: Record<string, string | readonly string[]> = { ...extractedFields }
-          const downloadedTargets = new Set<string>()
-          if (Object.hasOwn(fields, 'thumb') || Object.hasOwn(fields, 'photos') || Object.hasOwn(fields, 'content')) {
-            const content = typeof fields.content === 'string' ? fields.content : ''
-            const contentDocument = load(content, null, false)
-            const contentImages = contentDocument('img').toArray().flatMap(element => {
-              const image = contentDocument(element)
-              const target = image.attr('src') ?? image.attr('data-src') ?? ''
-              return target ? [new URL(target, detailPage.finalUrl).href] : []
-            })
-            const imageTargets = [
-              ...(typeof fields.thumb === 'string' && fields.thumb ? [fields.thumb] : []),
-              ...(typeof fields.photos === 'string' ? fields.photos.split(',').map(url => url.trim()).filter(Boolean) : []),
-              ...contentImages,
-            ]
-            const downloadDate = new Date()
-            const localizedImages = new Map<string, string>()
-            for (const target of imageTargets) {
-              const rawResourceUrl = new URL(target, detailPage.finalUrl)
-              const imagePolicy = { ...policy, allowedHosts: [...new Set([...policy.allowedHosts, rawResourceUrl.hostname.toLowerCase()])] }
-              const resourceUrl = await assertSafeUrl(rawResourceUrl.href, imagePolicy)
-              const targetKey = `image:${resourceUrl.href}`
-              if (downloadedTargets.has(targetKey)) continue
-              downloadedTargets.add(targetKey)
-              const relativePath = imagePath(request.site.name, resourceUrl, downloadDate)
-              const downloaded = await downloadResource({
-                url: resourceUrl.href, assetRoot, relativePath,
-                maxBytes: this.config.maxDownloadBytes, signal: controller.signal, policy: imagePolicy,
-              })
-              await request.onResource({
-                kind: 'image', sourceUrl: downloaded.finalUrl, detailUrl: detailPage.finalUrl, relativePath,
-                storageRoot: assetRoot,
-                sizeBytes: downloaded.sizeBytes, sha256: downloaded.sha256,
-              })
-              localizedImages.set(resourceUrl.href, relativePath)
-              localizedImages.set(downloaded.finalUrl, relativePath)
+        const pending = items.values()
+        const collect = async () => {
+          for (const item of pending) {
+            if (controller.signal.aborted) throw controller.signal.reason ?? new Error('Crawler run was cancelled')
+            const link = item.link
+            if (typeof link !== 'string') continue
+            const sourceUrl = new URL(link, listPage?.finalUrl ?? listUrl).href
+            const key = JSON.stringify([request.site.id, sourceUrl])
+            if (this.activeDetails.has(key) || request.shouldSkipArticle(sourceUrl)) {
+              await request.onProgress(0, 1, 1)
+              continue
             }
-            if (content) {
-              contentDocument('img').each((_, element) => {
-                const image = contentDocument(element)
-                const target = image.attr('src') ?? image.attr('data-src') ?? ''
-                if (!target) return
-                const absolute = new URL(target, detailPage.finalUrl).href
-                const localPath = localizedImages.get(absolute)
-                if (localPath) image.attr('src', localPath)
-                image.removeAttr('data-src')
-              })
-              fields.content = contentDocument.html() ?? ''
+            this.activeDetails.add(key)
+            try {
+              await this.acquireDetail(controller.signal)
+              try {
+                const detailPage = await this.loadHtml(sourceUrl, request.rule, request.site, controller.signal, timeoutSeconds, request.requestIntervalSeconds)
+                const extractedFields = Object.hasOwn(request.rule.detail.fields, 'byteType')
+                  ? extractFixedDetailHtml(detailPage.html, detailPage.finalUrl)
+                  : extractDetailHtml(detailPage.html, request.rule)
+                const fields: Record<string, string | readonly string[]> = { ...extractedFields }
+                const content = typeof fields.content === 'string' ? fields.content : ''
+                const document = load(content, null, false)
+                const contentImages = document('img').toArray().flatMap(element => {
+                  const image = document(element)
+                  const target = image.attr('src') ?? image.attr('data-src')
+                  return target ? [target] : []
+                })
+                const normalizeImageUrl = (target: string): URL | null => {
+                  const url = URL.parse(target.trim(), detailPage.finalUrl)
+                  if (!target.trim() || !url || (url.protocol !== 'http:' && url.protocol !== 'https:')) return null
+                  url.hash = ''
+                  return url
+                }
+                const rawPhotos = fields.photos
+                const photoTargets = typeof rawPhotos === 'string' ? rawPhotos.split(',') : rawPhotos ?? []
+                const photos = [...new Set(photoTargets.flatMap(target => {
+                  const url = normalizeImageUrl(target)
+                  return url ? [url.href] : []
+                }))]
+                if (rawPhotos !== undefined) fields.photos = typeof rawPhotos === 'string' ? photos.join(',') : photos
+                if (typeof fields.thumb === 'string') fields.thumb = normalizeImageUrl(fields.thumb)?.href ?? ''
+                const imageTargets = [
+                  ...(typeof fields.thumb === 'string' && fields.thumb ? [fields.thumb] : []),
+                  ...photos,
+                  ...contentImages,
+                ]
+                const resources = extractResourceHtml(detailPage.html, request.rule)
+                const images = new Map<string, CrawlerImageJob>()
+                const addImage = (target: string, template?: string) => {
+                  const url = normalizeImageUrl(target)
+                  if (!url || images.has(url.href)) return
+                  const relativePath = template ? resourcePath(template, request, 'image', url) : imagePath(request.site.name, url, new Date())
+                  images.set(url.href, { url: url.href, storageRoot: assetRoot, relativePath, status: 'pending' })
+                }
+                for (const target of imageTargets) addImage(target)
+                for (const resource of resources) if (resource.kind === 'image') addImage(resource.url, resource.pathTemplate)
+                const titleField = fields.title
+                const title = typeof titleField === 'string' && titleField
+                  ? titleField
+                  : typeof item.title === 'string' && item.title ? item.title : detailPage.finalUrl
+                await request.onArticle({ sourceUrl, title, fields: { ...fields, ...item }, images: [...images.values()] })
+                await request.onProgress(0, 1, 0)
+                const downloadedTargets = new Set<string>()
+                for (const resource of resources) {
+                  if (resource.kind === 'image') continue
+                  const resourceUrl = await assertSafeUrl(new URL(resource.url, detailPage.finalUrl).href, policy)
+                  const targetKey = `${resource.kind}:${resourceUrl.href}`
+                  if (downloadedTargets.has(targetKey)) continue
+                  downloadedTargets.add(targetKey)
+                  const relativePath = resourcePath(resource.pathTemplate, request, resource.kind, resourceUrl)
+                  const downloaded = await downloadResource({
+                    url: resourceUrl.href, assetRoot, relativePath,
+                    maxBytes: this.config.maxDownloadBytes, signal: requestSignal(), policy,
+                  })
+                  await request.onResource({
+                    kind: resource.kind, sourceUrl: downloaded.finalUrl, detailUrl: detailPage.finalUrl, relativePath,
+                    storageRoot: assetRoot,
+                    sizeBytes: downloaded.sizeBytes, sha256: downloaded.sha256,
+                  })
+                }
+              } finally {
+                this.activeDetailSlots -= 1
+                this.wakeDetails()
+              }
+            } finally {
+              this.activeDetails.delete(key)
             }
-          }
-          const titleField = fields.title
-          const title = typeof titleField === 'string' && titleField
-            ? titleField
-            : typeof item.title === 'string' && item.title ? item.title : detailPage.finalUrl
-          await request.onArticle({ sourceUrl, title, fields: { ...fields, ...item } })
-          await request.onProgress(0, 1, 0)
-          for (const resource of extractResourceHtml(detailPage.html, request.rule)) {
-            const resourceUrl = await assertSafeUrl(new URL(resource.url, detailPage.finalUrl).href, policy)
-            const targetKey = `${resource.kind}:${resourceUrl.href}`
-            if (downloadedTargets.has(targetKey)) continue
-            downloadedTargets.add(targetKey)
-            const relativePath = resourcePath(resource.pathTemplate, request, resource.kind, resourceUrl)
-            const downloaded = await downloadResource({
-              url: resourceUrl.href, assetRoot, relativePath,
-              maxBytes: this.config.maxDownloadBytes, signal: controller.signal, policy,
-            })
-            await request.onResource({
-              kind: resource.kind, sourceUrl: downloaded.finalUrl, detailUrl: detailPage.finalUrl, relativePath,
-              storageRoot: assetRoot,
-              sizeBytes: downloaded.sizeBytes, sha256: downloaded.sha256,
-            })
           }
         }
+        const outcomes = await Promise.allSettled(Array.from({ length: Math.min(6, items.length) }, async () => {
+          try { await collect() }
+          catch (error) { controller.abort(error); throw error }
+        }))
+        for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason
       }
     } finally {
       request.signal.removeEventListener('abort', stop)
@@ -288,21 +352,45 @@ export class CrawleeEngine implements CrawlerEngine {
     }
   }
 
+  /** Download one queued image using the site's URL checks. */
+  async downloadImage(job: CrawlerImageJob, site: SiteRecord, detailUrl: string, signal: AbortSignal) {
+    const url = new URL(job.url)
+    const policy = policyFor(site)
+    const downloaded = await downloadResource({
+      url: job.url, assetRoot: job.storageRoot, relativePath: job.relativePath, signal,
+      maxBytes: this.config.maxDownloadBytes,
+      ...(site.watermarkDataUrl ? {
+        transform: (path: string) => this.watermark(path, site.watermarkDataUrl!, site.watermarkPosition ?? 'br', signal),
+      } : {}),
+      policy: { ...policy, allowedHosts: [...new Set([...policy.allowedHosts, url.hostname])] },
+    })
+    return {
+      kind: 'image' as const, watermarked: Boolean(site.watermarkDataUrl), sourceUrl: job.url, detailUrl, storageRoot: job.storageRoot,
+      relativePath: job.relativePath, sizeBytes: downloaded.sizeBytes, sha256: downloaded.sha256,
+    }
+  }
+
   async pause(runId: TaskRunId): Promise<void> { this.controllers.get(runId)?.abort('paused') }
   async cancel(runId: TaskRunId): Promise<void> { this.controllers.get(runId)?.abort('cancelled') }
 
-  private async loadHtml(rawUrl: string, rule: CrawlRule, site: SiteRecord, signal?: AbortSignal): Promise<LoadedHtml> {
+  private async loadApiList(url: string, request: EngineRunRequest, signal: () => AbortSignal): Promise<ListSourceTestResult> {
+    await this.throttle(request.site.id, request.signal, request.requestIntervalSeconds)
+    return this.testListSource({ site: request.site, type: request.rule.mode === 'browser' ? 'click' : 'api', url, page: request.task.startPage }, signal())
+  }
+
+  private async loadHtml(rawUrl: string, rule: CrawlRule, site: SiteRecord, signal?: AbortSignal, timeoutSeconds = this.config.navigationTimeoutSeconds, requestIntervalSeconds = 60 / this.config.maxRequestsPerMinute): Promise<LoadedHtml> {
     const policy = policyFor(site)
     const url = (await assertSafeUrl(rawUrl, policy)).href
     if (rule.mode === 'browser') {
-      await this.throttle(signal)
-      return this.loadBrowser(url, rule, site, signal)
+      await this.throttle(site.id, signal, requestIntervalSeconds)
+      return this.loadBrowser(url, rule, site, signal, timeoutSeconds, requestIntervalSeconds)
     }
     let lastError: unknown
     for (let attempt = 0; attempt <= this.config.maxRequestRetries; attempt += 1) {
       try {
-        await this.throttle(signal)
-        const result = await fetchHtml(url, policy, this.config.maxHtmlBytes, signal)
+        await this.throttle(site.id, signal, requestIntervalSeconds)
+        const deadline = AbortSignal.timeout(timeoutSeconds * 1000)
+        const result = await fetchHtml(url, policy, this.config.maxHtmlBytes, signal ? AbortSignal.any([signal, deadline]) : deadline)
         return { ...result, engine: 'http' }
       } catch (error) {
         lastError = error
@@ -310,19 +398,19 @@ export class CrawleeEngine implements CrawlerEngine {
       }
     }
     if (rule.mode !== 'auto') throw lastError
-    await this.throttle(signal)
-    return this.loadBrowser(url, rule, site, signal)
+    await this.throttle(site.id, signal, requestIntervalSeconds)
+    return this.loadBrowser(url, rule, site, signal, timeoutSeconds, requestIntervalSeconds)
   }
 
-  private async loadBrowser(rawUrl: string, rule: CrawlRule, site: SiteRecord, signal?: AbortSignal): Promise<LoadedHtml> {
+  private async loadBrowser(rawUrl: string, rule: CrawlRule, site: SiteRecord, signal: AbortSignal | undefined, timeoutSeconds: number, requestIntervalSeconds: number): Promise<LoadedHtml> {
     const policy = policyFor(site)
     let result: LoadedHtml | undefined
     const crawler = new PlaywrightCrawler({
       maxConcurrency: 1,
-      maxRequestsPerMinute: this.config.maxRequestsPerMinute,
+      ...(requestIntervalSeconds === -1 ? {} : { maxRequestsPerMinute: Math.floor(60 / requestIntervalSeconds) }),
       maxRequestRetries: this.config.maxRequestRetries,
       maxRequestsPerCrawl: 1,
-      navigationTimeoutSecs: this.config.navigationTimeoutSeconds,
+      navigationTimeoutSecs: timeoutSeconds,
       preNavigationHooks: [async ({ page }) => {
         const abort = (): void => { void page.close() }
         signal?.addEventListener('abort', abort, { once: true })
@@ -347,10 +435,14 @@ export class CrawleeEngine implements CrawlerEngine {
     return result
   }
 
-  private async throttle(signal?: AbortSignal): Promise<void> {
+  private async throttle(siteId: string, signal?: AbortSignal, requestIntervalSeconds = 60 / this.config.maxRequestsPerMinute): Promise<void> {
     if (signal?.aborted) throw signal.reason ?? new Error('Crawler run was cancelled')
-    const interval = Math.ceil(60_000 / this.config.maxRequestsPerMinute)
-    const waitMs = Math.max(0, this.nextRequestAt - Date.now())
+    if (requestIntervalSeconds === -1) return
+    const interval = Math.ceil(requestIntervalSeconds * 1000)
+    const now = Date.now()
+    const startAt = Math.max(now, this.nextRequestAt.get(siteId) ?? 0)
+    this.nextRequestAt.set(siteId, startAt + interval)
+    const waitMs = startAt - now
     if (waitMs > 0) {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve() }, waitMs)
@@ -358,7 +450,6 @@ export class CrawleeEngine implements CrawlerEngine {
         signal?.addEventListener('abort', abort, { once: true })
       })
     }
-    this.nextRequestAt = Date.now() + interval
   }
 }
 

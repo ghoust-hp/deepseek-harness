@@ -19,21 +19,25 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
+    "@deepseek-ai/dsh-llm": "workspace:*",
     "@deepseek-ai/dsh-sandbox": "workspace:*",
     "@deepseek-ai/dsh-storage-domain": "workspace:*",
     "@deepseek-ai/dsh-subprocess": "workspace:*"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
+    "@deepseek-ai/dsh-llm": "workspace:*",
     "@deepseek-ai/dsh-sandbox": "workspace:*",
     "@deepseek-ai/dsh-storage-domain": "workspace:*",
     "@deepseek-ai/dsh-subprocess": "workspace:*",
     "@types/node": "^22.20.1"
   },
   "dependencies": {
+    "@deepseek-ai/dsh-native-command": "workspace:*",
     "@deepseek-ai/dsh-experimental-site-crawler-contract": "workspace:*",
     "mysql2": "^3.24.6",
-    "zod": "4.4.3"
+    "zod": "4.4.3",
+    "@deepseek-ai/schemastery": "workspace:~"
   },
   "files": [
     "lib/index.js",

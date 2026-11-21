@@ -1,7 +1,7 @@
 // @ts-nocheck — preserved verbatim from the user-supplied Figma export.
 import { useRef, useState } from 'react'
 import { Plus, Search, Pencil, Trash2, ImagePlus, ExternalLink, X, ZoomIn } from 'lucide-react'
-import { Card, Button, Field, FilterBar, FilterField, Input, Textarea, Modal, Th, Td, Empty, cx } from '../ui.tsx'
+import { DestructiveDialog, Card, Button, Field, FilterBar, FilterField, Input, Textarea, Modal, Th, Td, Empty, cx } from '../ui.tsx'
 import { useStore, uid, now, WM_LABEL, IMG, type Site, type WmPos } from '../store.tsx'
 
 const POS: WmPos[] = ['tl', 'tc', 'tr', 'ml', 'mc', 'mr', 'bl', 'bc', 'br']
@@ -44,14 +44,14 @@ export default function Sites() {
       <FilterBar actions={<Button variant="primary" onClick={() => setEdit(blank())}><Plus className="size-3.5" /> 新增站点</Button>}>
         <FilterField label="关键词" className="w-80"><div className="flex h-9 items-center gap-2 rounded-lg border border-line bg-white px-3">
           <Search className="size-3.5 text-mute" />
-          <input value={kw} onChange={(e) => setKw(e.target.value)} placeholder="搜索站点名称、网址、备注" className="flex-1 text-[13px] outline-none placeholder:text-[#b0b4ba]" />
+          <input value={kw} onChange={(e) => setKw(e.target.value)} placeholder="名称、网址或备注" className="flex-1 text-[13px] outline-none placeholder:text-[#b0b4ba]" />
         </div></FilterField>
       </FilterBar>
 
       {loadError && <div role="alert" className="flex items-center justify-between rounded-lg border border-[#f2b85c] bg-[#fff4e0] px-4 py-2.5 text-[13px] text-[#b36b00]"><span>站点数据加载失败：{loadError}</span><Button variant="outline" onClick={() => { void refresh() }}>重试</Button></div>}
 
       <Card className="overflow-hidden">
-        <table className="w-full">
+        <div className="crawler-table-overflow"><table className="w-full">
           <thead className="border-b border-line bg-[#fafbfc]">
             <tr><Th>站点名称</Th><Th>网址</Th><Th>备注</Th><Th>水印图</Th><Th>水印位置</Th><Th>采集规则</Th><Th>创建时间</Th><Th className="text-right">操作</Th></tr>
           </thead>
@@ -86,7 +86,7 @@ export default function Sites() {
               )
             })}
           </tbody>
-        </table>
+        </table></div>
         {!list.length && <Empty text={loading ? '正在加载站点' : kw ? '没有匹配的站点' : '还没有站点'} action={!loading && !kw && <Button variant="primary" onClick={() => setEdit(blank())}><Plus className="size-3.5" /> 新增站点</Button>} />}
       </Card>
 
@@ -151,13 +151,12 @@ export default function Sites() {
         </div>
       )}
 
-      <Modal open={!!del} onClose={() => setDel(null)} title="删除站点" width={420}
-        footer={<><Button variant="outline" onClick={() => setDel(null)}>取消</Button><Button variant="danger" onClick={() => { void (async () => { if (!del || !await deleteSite(del)) return; setDel(null); toastMsg('站点已删除') })() }}>确认删除</Button></>}>
-        <p className="text-[13.5px] leading-relaxed text-[#4b4f56]">
+      <DestructiveDialog open={!!del} onClose={() => setDel(null)} title="删除站点" onConfirm={async () => { if (!del || !await deleteSite(del)) return; setDel(null); toastMsg('站点已删除') }}>
+        <p>
           确定删除站点 <b>{del?.name}</b> 吗？
           {del && tasks.some((t) => t.siteId === del.id) && <span className="mt-2 block text-[12.5px] text-[#b36b00]">该站点有关联的采集任务，删除后这些任务将无法继续执行。</span>}
         </p>
-      </Modal>
+      </DestructiveDialog>
     </div>
   )
 }

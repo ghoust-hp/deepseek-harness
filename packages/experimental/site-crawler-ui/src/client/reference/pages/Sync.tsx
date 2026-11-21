@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react'
 import { Database, Plus, Loader2, RefreshCw, Trash2, Pencil } from 'lucide-react'
 import { FieldMappingId, SyncTargetId } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
-import { Card, CardHead, Badge, Button, Field, Input, Modal, Select, Th, Td, Empty, cx } from '../ui.tsx'
+import { useDestructiveAction, Card, CardHead, Badge, Button, Field, Input, Modal, Select, Th, Td, Empty, cx } from '../ui.tsx'
 import { FIXED_DETAIL_FIELD_META, useStore } from '../store.tsx'
 
 const sourceOptions = [
@@ -27,6 +27,7 @@ const sourceOptions = [
 ]
 
 const fixedTables = ['v9_download_cg', 'v9_download_cg_data']
+const requiredTables = [...fixedTables, 'v9_category']
 const mainDefaults = { catid: 'const:0', typeid: 'const:0', title: 'fields.title', style: 'const:', thumb: 'resource:thumb', keywords: 'fields.keywords', description: 'content:255', posids: 'const:0', url: 'sourceUrl', username: 'const:admin', inputtime: 'unix:now', updatetime: 'unix:now', apkname: 'fields.apkname', apkpgname: 'fields.apkpgname', md5value: 'fields.md5value', product: 'fields.product', version: 'fields.version', filesize: 'fields.filesize', stars: 'const:5', seokeyword: 'fields.seokeyword', listshow: 'const:1', apptitle: 'fields.apptitle', byteType: 'fields.byteType', bah: 'fields.bah', ori_url: 'sourceUrl' }
 const dataDefaults = { id: 'parent:id', content: 'rewrite:content', downfiles: 'resource:apk', photos: 'resource:photos-json' }
 const detailFieldNames = new Set(FIXED_DETAIL_FIELD_META.map(([key]) => key))
@@ -39,8 +40,11 @@ function createDefaultMapping(table, columns) {
   }))
 }
 
+const emptyTargetDraft = { id: '', createdAt: '', name: '', host: '', port: '3306', database: '', username: '', password: '', imageOrigin: '', hasPassword: false }
+
 export default function Sync() {
   const store = useStore()
+  const [confirmDeletion, deletionDialog] = useDestructiveAction()
   const [selectedTarget, setSelectedTarget] = useState(store.syncTargets[0]?.id ?? '')
   const [targetOpen, setTargetOpen] = useState(false)
   const [testStatus, setTestStatus] = useState('')
@@ -49,17 +53,28 @@ export default function Sync() {
   const [error, setError] = useState('')
   const [tables, setTables] = useState([])
   const [columns, setColumns] = useState([])
-  const [targetDraft, setTargetDraft] = useState({ name: '', host: '', port: '3306', database: '', username: '', password: '' })
+  const [targetDraft, setTargetDraft] = useState(emptyTargetDraft)
   const [mappingDraft, setMappingDraft] = useState({ id: '', targetId: '', table: '', fields: {}, createdAt: '' })
   useEffect(() => { if (!selectedTarget && store.syncTargets[0]) setSelectedTarget(store.syncTargets[0].id) }, [selectedTarget, store.syncTargets])
 
-  const targetRecord = () => { const timestamp = new Date().toISOString(); return { id: SyncTargetId(crypto.randomUUID()), name: targetDraft.name.trim(), host: targetDraft.host.trim(), port: Number(targetDraft.port), database: targetDraft.database.trim(), username: targetDraft.username.trim(), password: targetDraft.password, createdAt: timestamp, updatedAt: timestamp } }
+  const openTarget = (target) => {
+    setError('')
+    setTestStatus('')
+    setTargetDraft(target ? { ...target, port: String(target.port), password: '', imageOrigin: target.imageOrigin ?? '' } : emptyTargetDraft)
+    setTargetOpen(true)
+  }
+  const targetRecord = () => {
+    const timestamp = new Date().toISOString()
+    const { id, createdAt, name, host, port, database, username, password, imageOrigin } = targetDraft
+    return { id: SyncTargetId(id || crypto.randomUUID()), name: name.trim(), host: host.trim(), port: Number(port), database: database.trim(), username: username.trim(), password, imageOrigin: imageOrigin.trim() || undefined, createdAt: createdAt || timestamp, updatedAt: timestamp }
+  }
   const testTarget = async () => {
     setBusy(true); setError('')
     try {
       const target = targetRecord(); const tested = await store.testSyncTarget(target)
       if (!tested.ok) { setTestStatus(`连接失败：${tested.message}`); return }
-      setTables(tested.value); setTestStatus(`连接成功，读取到 ${tested.value.length} 张表`)
+      const missing = requiredTables.filter(table => !tested.value.includes(table))
+      setTables(tested.value); setTestStatus(missing.length ? `连接失败：缺少必需表 ${missing.join('、')}` : '连接成功，3 张必需表均可用')
     } finally { setBusy(false) }
   }
   const saveTarget = async () => {
@@ -68,7 +83,6 @@ export default function Sync() {
       const target = targetRecord(); const saved = await store.saveSyncTarget(target)
       if (!saved.ok) return setError(`保存失败：${saved.message}`)
       setSelectedTarget(target.id); setTargetOpen(false); setTestStatus('')
-      setTargetDraft({ name: '', host: '', port: '3306', database: '', username: '', password: '' })
     } finally { setBusy(false) }
   }
   const openMapping = async () => {
@@ -102,7 +116,8 @@ export default function Sync() {
   const selectedMappings = store.fieldMappings.filter(item => item.targetId === selectedTarget)
 
   return <div className="space-y-5">
-    {error && <div className="rounded-lg border border-[#f2c6c2] bg-[#fff8f7] px-3 py-2 text-[12.5px] text-[#c93a32]">{error}</div>}
+    {deletionDialog}
+    {error && !targetOpen && <div className="rounded-lg border border-[#f2c6c2] bg-[#fff8f7] px-3 py-2 text-[12.5px] text-[#c93a32]">{error}</div>}
     <div className="grid grid-cols-4 gap-4">
       {store.syncTargets.map(target => {
         return <Card key={target.id} className={cx('cursor-pointer p-4', selectedTarget === target.id && 'border-brand/50 ring-3 ring-brand/8')}>
@@ -116,15 +131,18 @@ export default function Sync() {
           </div>
           <div className="mt-3 flex items-center justify-between border-t border-line pt-2.5 text-[12px] text-mute">
             <span>数据库：{target.database}</span>
-            <button type="button" onClick={() => void store.deleteSyncTarget(target.id)} className="rounded-md p-1 text-mute hover:bg-[#fdf4f3] hover:text-[#c93a32]" title="删除目标库"><Trash2 className="size-3.5" /></button>
+            <div className="flex items-center gap-1">
+              <Button variant="ghost" onClick={() => openTarget(target)}><Pencil className="size-3.5" /> 编辑</Button>
+              <button type="button" onClick={() => confirmDeletion({ title: '删除目标库', children: `确定删除目标库“${target.name}”及其字段映射吗？`, onConfirm: async () => { const result = await store.deleteSyncTarget(target.id); if (!result.ok) throw new Error(result.message) } })} className="rounded-md p-1 text-mute hover:bg-[#fdf4f3] hover:text-[#c93a32]" title="删除目标库"><Trash2 className="size-3.5" /></button>
+            </div>
           </div>
         </Card>
       })}
-      <button onClick={() => setTargetOpen(true)} className="flex min-h-[150px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[#d6d9de] text-[13px] text-mute hover:border-brand hover:text-brand"><Plus className="size-5" /> 添加目标库</button>
+      <button onClick={() => openTarget()} className="flex min-h-[150px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[#d6d9de] text-[13px] text-mute hover:border-brand hover:text-brand"><Plus className="size-5" /> 添加目标库</button>
     </div>
     <Card><CardHead title="字段映射" desc="本地详情字段 → MySQL 目标表字段" right={<Button variant="primary" disabled={!selectedTarget} onClick={() => void openMapping()}><Plus className="size-3.5" /> 新增映射</Button>} />
-      {selectedMappings.length ? <table className="w-full"><thead className="border-b border-line bg-[#fafbfc]"><tr><Th>目标表</Th><Th>已映射字段</Th><Th>目标库</Th><Th className="text-right">操作</Th></tr></thead><tbody className="divide-y divide-line">{selectedMappings.map(mapping => <tr key={mapping.id}><Td className="font-mono">{mapping.table}</Td><Td>{Object.keys(mapping.fields).length} 个</Td><Td>{store.syncTargets.find(item => item.id === mapping.targetId)?.name}</Td><Td className="text-right"><div className="flex justify-end gap-1"><Button variant="ghost" onClick={() => void editMapping(mapping)}><Pencil className="size-3.5" /> 编辑</Button><Button variant="ghost" className="text-[#c93a32]" onClick={() => void store.deleteFieldMapping(mapping.id)}><Trash2 className="size-3.5" /> 删除</Button></div></Td></tr>)}</tbody></table> : <Empty text="选择目标库后，新增 v9_download_cg 和 v9_download_cg_data 的字段映射" />}</Card>
-    <Modal open={targetOpen} onClose={() => { setTargetOpen(false); setTestStatus('') }} title="添加 MySQL 5.7 目标库" footer={<><Button variant="outline" onClick={() => { setTargetOpen(false); setTestStatus('') }}>取消</Button><Button variant="outline" disabled={busy || !targetDraft.host || !targetDraft.database || !targetDraft.username} onClick={() => void testTarget()}>{busy && <Loader2 className="size-3.5 animate-spin" />} 测试连接</Button><Button variant="primary" disabled={busy || !targetDraft.name || !targetDraft.host || !targetDraft.database || !targetDraft.username} onClick={() => void saveTarget()}>保存</Button></>}><div className="space-y-4"><div className="grid grid-cols-2 gap-4"><Field label="配置名称" required><Input value={targetDraft.name} onChange={name => setTargetDraft({ ...targetDraft, name })} /></Field><Field label="数据库" required><Input value={targetDraft.database} onChange={database => setTargetDraft({ ...targetDraft, database })} /></Field><Field label="主机" required><Input value={targetDraft.host} onChange={host => setTargetDraft({ ...targetDraft, host })} /></Field><Field label="端口" required><Input value={targetDraft.port} onChange={port => setTargetDraft({ ...targetDraft, port })} /></Field><Field label="用户名" required><Input value={targetDraft.username} onChange={username => setTargetDraft({ ...targetDraft, username })} /></Field><Field label="密码"><Input type="password" value={targetDraft.password} onChange={password => setTargetDraft({ ...targetDraft, password })} /></Field></div>{testStatus && <div className={cx('rounded-lg border px-3 py-2 text-[12.5px]', testStatus.startsWith('连接成功') ? 'border-[#b9e2c8] bg-[#f4fbf6] text-[#1a8a4a]' : 'border-[#f2c6c2] bg-[#fff8f7] text-[#c93a32]')}>{testStatus}</div>}</div></Modal>
+      {selectedMappings.length ? <div className="crawler-table-overflow"><table className="w-full"><thead className="border-b border-line bg-[#fafbfc]"><tr><Th>目标表</Th><Th>已映射字段</Th><Th>目标库</Th><Th className="text-right">操作</Th></tr></thead><tbody className="divide-y divide-line">{selectedMappings.map(mapping => <tr key={mapping.id}><Td className="font-mono">{mapping.table}</Td><Td>{Object.keys(mapping.fields).length} 个</Td><Td>{store.syncTargets.find(item => item.id === mapping.targetId)?.name}</Td><Td className="text-right"><div className="flex justify-end gap-1"><Button variant="ghost" onClick={() => void editMapping(mapping)}><Pencil className="size-3.5" /> 编辑</Button><Button variant="ghost" className="text-[#c93a32]" onClick={() => confirmDeletion({ title: '删除字段映射', children: `确定删除“${mapping.table}”的字段映射吗？`, onConfirm: async () => { const result = await store.deleteFieldMapping(mapping.id); if (!result.ok) throw new Error(result.message) } })}><Trash2 className="size-3.5" /> 删除</Button></div></Td></tr>)}</tbody></table></div> : <Empty text="选择目标库后，新增 v9_download_cg 和 v9_download_cg_data 的字段映射" />}</Card>
+    <Modal open={targetOpen} onClose={() => { setTargetOpen(false); setTestStatus('') }} title={targetDraft.id ? '编辑 MySQL 5.7 目标库' : '添加 MySQL 5.7 目标库'} footer={<><Button variant="outline" onClick={() => { setTargetOpen(false); setTestStatus('') }}>取消</Button><Button variant="outline" disabled={busy || !targetDraft.host || !targetDraft.database || !targetDraft.username} onClick={() => void testTarget()}>{busy && <Loader2 className="size-3.5 animate-spin" />} 测试连接</Button><Button variant="primary" disabled={busy || !targetDraft.name || !targetDraft.host || !targetDraft.database || !targetDraft.username} onClick={() => void saveTarget()}>保存</Button></>}><div className="space-y-4"><div className="grid grid-cols-2 gap-4"><Field label="配置名称" required><Input value={targetDraft.name} onChange={name => setTargetDraft({ ...targetDraft, name })} /></Field><Field label="数据库" required><Input value={targetDraft.database} onChange={database => setTargetDraft({ ...targetDraft, database })} /></Field><Field label="主机" required><Input value={targetDraft.host} onChange={host => setTargetDraft({ ...targetDraft, host })} /></Field><Field label="端口" required><Input value={targetDraft.port} onChange={port => setTargetDraft({ ...targetDraft, port })} /></Field><Field label="用户名" required><Input value={targetDraft.username} onChange={username => setTargetDraft({ ...targetDraft, username })} /></Field><Field label="密码"><Input type="password" placeholder={targetDraft.hasPassword ? '留空保留原密码' : undefined} value={targetDraft.password} onChange={password => setTargetDraft({ ...targetDraft, password })} /></Field></div><Field label="图片域名"><div className="crawler-input-append"><Input placeholder="https://pic.example.com" value={targetDraft.imageOrigin} onChange={imageOrigin => setTargetDraft({ ...targetDraft, imageOrigin })} /><span>/uploadfile</span></div></Field>{error && <div role="alert" className="text-[#c93a32]">{error}</div>}{testStatus && <div className={cx('rounded-lg border px-3 py-2 text-[12.5px]', testStatus.startsWith('连接成功') ? 'border-[#b9e2c8] bg-[#f4fbf6] text-[#1a8a4a]' : 'border-[#f2c6c2] bg-[#fff8f7] text-[#c93a32]')}>{testStatus}</div>}</div></Modal>
     <Modal open={mappingOpen} onClose={() => setMappingOpen(false)} width={980} title={mappingDraft.id ? '编辑字段映射' : '新增字段映射'} footer={<><Button variant="outline" onClick={() => setMappingOpen(false)}>取消</Button><Button variant="primary" disabled={!mappingDraft.table || !Object.values(mappingDraft.fields).some(Boolean)} onClick={() => void saveMapping()}>{mappingDraft.id ? '保存修改' : '保存映射'}</Button></>}>
       <div className="space-y-4">
         <Field label="目标数据库"><Input value={store.syncTargets.find(item => item.id === selectedTarget)?.name ?? ''} disabled /></Field>

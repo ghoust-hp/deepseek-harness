@@ -1,11 +1,15 @@
 /** Durable repository over one open storage domain. */
+import type { RewritePromptSettings } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import {
   canTransitionTask,
+  defaultCrawlerRequestTimeout,
+  defaultCrawlerRequestRate,
   type ArticleId,
   type ArticleRecord,
   type CrawlRequestId,
   type CrawlRequestRecord,
+  type CrawlerImageJob,
   type ResourceId,
   type ResourceRecord,
   type RuleId,
@@ -19,8 +23,9 @@ import {
   type TaskRunId,
   type TaskRunRecord,
   type TaskStatus,
-  type SyncTargetId, type SyncTargetRecord, type SyncTargetSummary,
+  type CrawlerSystemSettings, type CrawlerOverview, type ArticleSyncStatus, type SyncTargetId, type SyncTargetRecord, type SyncTargetSummary,
   type FieldMappingId, type FieldMappingRecord, type SyncRunId, type SyncRunRecord,
+  type SyncTaskId, type SyncTaskRecord, type SyncLogId, type SyncLogRecord,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import type { SiteCrawlerDomainSpec } from './domain.ts'
 import { RepositoryError } from './errors.ts'
@@ -37,6 +42,12 @@ export interface RepositoryTables {
   readonly syncTargets: KvTable<SyncTargetId, SyncTargetRecord>
   readonly fieldMappings: KvTable<FieldMappingId, FieldMappingRecord>
   readonly syncRuns: KvTable<SyncRunId, SyncRunRecord>
+  readonly syncTasks: KvTable<SyncTaskId, SyncTaskRecord>
+  readonly crawlerSettings: KvTable<'settings', CrawlerSystemSettings>
+  readonly requestRates: KvTable<'requests_per_minute', number>
+  readonly systemSettings: KvTable<'request_timeout_seconds', number>
+  readonly rewritePrompts: KvTable<'settings', RewritePromptSettings>
+  readonly syncLogs: KvTable<SyncLogId, SyncLogRecord>
 }
 
 /** Project the declared domain into stable repository table names. */
@@ -53,6 +64,12 @@ export function repositoryTables(domain: Domain<SiteCrawlerDomainSpec>): Reposit
     syncTargets: domain.table('sync_targets'),
     fieldMappings: domain.table('field_mappings'),
     syncRuns: domain.table('sync_runs'),
+    syncTasks: domain.table('sync_tasks'),
+    crawlerSettings: domain.table('crawler_settings'),
+    requestRates: domain.table('request_rates'),
+    systemSettings: domain.table('system_settings'),
+    rewritePrompts: domain.table('rewrite_prompts'),
+    syncLogs: domain.table('sync_logs'),
   }
 }
 
@@ -198,6 +215,18 @@ export class SiteCrawlerRepository {
     await this.tables.tasks.delete(id)
   }
 
+  async clearCollectedData(): Promise<void> {
+    const { syncLogs, syncRuns, syncTasks, resources, articles, crawlRequests, taskRuns, tasks } = this.tables
+    await syncLogs.deleteMany([...syncLogs.keys()])
+    await syncRuns.deleteMany([...syncRuns.keys()])
+    await syncTasks.deleteMany([...syncTasks.keys()])
+    await resources.deleteMany([...resources.keys()])
+    await articles.deleteMany([...articles.keys()])
+    await crawlRequests.deleteMany([...crawlRequests.keys()])
+    await taskRuns.deleteMany([...taskRuns.keys()])
+    await tasks.deleteMany([...tasks.keys()])
+  }
+
   async clearTaskProgress(id: TaskId): Promise<void> {
     const task = this.tables.tasks.get(id)
     if (!task) throw new RepositoryError('missing-record', `Task ${id} does not exist`)
@@ -242,16 +271,18 @@ export class SiteCrawlerRepository {
     return { items: filtered.slice(start, start + pageSize), page, pageSize, total: filtered.length }
   }
 
+  listRunArticles(runId: TaskRunId): readonly ArticleRecord[] {
+    const legacyUrls = new Set(this.listResources().filter(resource => resource.runId === runId).map(resource => resource.detailUrl))
+    return this.listArticles().filter(article => article.runId === runId || (!article.runId && legacyUrls.has(article.sourceUrl)))
+  }
+
   async deleteArticles(ids: readonly ArticleId[]): Promise<number> {
     return this.tables.articles.deleteMany(ids)
   }
 
   async saveArticleRewrite(id: ArticleId, status: ArticleRecord['rewriteStatus'], content: string, prompt: string): Promise<ArticleRecord> {
-    const article = this.tables.articles.get(id)
-    if (!article) throw new RepositoryError('missing-record', `Article ${id} does not exist`)
-    const updated = { ...article, rewriteStatus: status, rewrittenContent: content, rewritePrompt: prompt }
-    await this.tables.articles.put(id, updated)
-    return updated
+    if (!this.tables.articles.get(id)) throw new RepositoryError('missing-record', `Article ${id} does not exist`)
+    return this.tables.articles.update(id, article => ({ ...article, rewriteStatus: status, rewrittenContent: content, rewritePrompt: prompt }))
   }
 
   articles(ids: readonly ArticleId[]): readonly ArticleRecord[] {
@@ -263,6 +294,8 @@ export class SiteCrawlerRepository {
     const urls = new Set(articles.map(article => article.sourceUrl))
     return this.listResources().filter(resource => resource.kind === 'image' && urls.has(resource.detailUrl))
   }
+
+  resource(id: ResourceId): ResourceRecord | undefined { return this.tables.resources.get(id) }
 
   async deleteResources(ids: readonly ResourceId[]): Promise<number> { return this.tables.resources.deleteMany(ids) }
 
@@ -299,6 +332,115 @@ export class SiteCrawlerRepository {
     return [...this.tables.syncRuns.entries()].map(([, value]) => value).sort((left, right) => right.createdAt.localeCompare(left.createdAt))
   }
   async saveSyncRun(run: SyncRunRecord): Promise<void> { await this.tables.syncRuns.put(run.id, run) }
+  listTaskRuns(): readonly TaskRunRecord[] {
+    return [...this.tables.taskRuns.entries()].map(([, value]) => value).sort((left, right) => right.startedAt.localeCompare(left.startedAt))
+  }
+  getSystemSettings(): CrawlerSystemSettings {
+    const current = this.tables.crawlerSettings.get('settings')
+    if (current) return current
+    const rate = this.tables.requestRates.get('requests_per_minute') ?? defaultCrawlerRequestRate
+    return {
+      detailConcurrency: 0, imageConcurrency: 0,
+      requestIntervalSeconds: Math.ceil(60_000 / rate) / 1000,
+      requestTimeoutSeconds: this.tables.systemSettings.get('request_timeout_seconds') ?? defaultCrawlerRequestTimeout,
+    }
+  }
+
+  async saveSystemSettings(settings: CrawlerSystemSettings): Promise<CrawlerSystemSettings> {
+    await this.tables.crawlerSettings.put('settings', settings)
+    return settings
+  }
+
+  readRewritePrompts(): RewritePromptSettings {
+    return this.tables.rewritePrompts.get('settings') ?? { prompts: [] }
+  }
+
+  async saveRewritePrompts(settings: RewritePromptSettings): Promise<RewritePromptSettings> {
+    await this.tables.rewritePrompts.put('settings', settings)
+    return settings
+  }
+
+  listSyncTasks(): readonly SyncTaskRecord[] {
+    return [...this.tables.syncTasks.entries()].map(([, value]) => value).sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+  }
+  syncTask(id: SyncTaskId): SyncTaskRecord | undefined { return this.tables.syncTasks.get(id) }
+  async saveSyncTask(task: SyncTaskRecord): Promise<SyncTaskRecord> {
+    if (!this.tables.syncTargets.get(task.targetId)) throw new RepositoryError('missing-record', `Sync target ${task.targetId} does not exist`)
+    await this.tables.syncTasks.put(task.id, task)
+    return task
+  }
+  async updateSyncTask(id: SyncTaskId, update: (task: SyncTaskRecord) => SyncTaskRecord): Promise<SyncTaskRecord> {
+    return this.tables.syncTasks.update(id, update)
+  }
+  async deleteSyncTask(id: SyncTaskId): Promise<void> {
+    await this.tables.syncLogs.deleteMany([...this.tables.syncLogs.entries()].filter(([, value]) => value.taskId === id).map(([key]) => key))
+    await this.tables.syncTasks.delete(id)
+  }
+  async saveSyncLog(log: SyncLogRecord): Promise<void> { await this.tables.syncLogs.put(log.id, log) }
+  async clearSyncLogs(taskId: SyncTaskId): Promise<void> {
+    await this.tables.syncLogs.deleteMany([...this.tables.syncLogs.entries()].filter(([, value]) => value.taskId === taskId).map(([key]) => key))
+  }
+  /** @param timeZone - IANA time zone for calendar-day totals. @returns Current overview statistics. */
+  getOverview(timeZone: string): CrawlerOverview {
+    const clock = new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
+    const today = clock.format(new Date())
+    const date = new Date(today + 'T00:00:00Z')
+    const trend = Array.from({ length: 7 }, (_, index) => {
+      const day = new Date(date)
+      day.setUTCDate(day.getUTCDate() - (6 - index))
+      return { date: day.toISOString().slice(0, 10), count: 0 }
+    })
+    const days = new Map(trend.map(day => [day.date, day]))
+    let pendingRewrite = 0
+    for (const [, article] of this.tables.articles.entries()) {
+      const day = days.get(clock.format(new Date(article.createdAt)))
+      if (day) day.count += 1
+      if (article.rewriteStatus !== 'done' || !article.rewrittenContent.trim()) pendingRewrite += 1
+    }
+    const running: CrawlerOverview['running'][number][] = []
+    for (const task of this.listTasks()) {
+      if (task.status === 'running') running.push({ id: task.id, name: task.name, kind: 'crawl', processed: task.collected, total: task.total })
+    }
+    const syncTasks = this.listSyncTasks()
+    for (const task of syncTasks) {
+      if (task.status === 'running') running.push({ id: task.id, name: task.name, kind: 'sync', processed: task.processed, total: task.total })
+    }
+    const failures: CrawlerOverview['failures'][number][] = []
+    for (const run of this.listTaskRuns()) {
+      if (run.status !== 'failed') continue
+      const task = this.tables.tasks.get(run.taskId)
+      failures.push({ id: run.id, name: task?.name ?? '采集任务', kind: 'crawl', detail: run.failure?.detail ?? '', at: run.finishedAt ?? run.startedAt })
+    }
+    for (const task of syncTasks) {
+      if (task.status !== 'failed' && task.status !== 'partial') continue
+      failures.push({ id: task.id, name: task.name, kind: 'sync', detail: task.detail, at: task.finishedAt ?? task.updatedAt })
+    }
+    let todaySyncFailures = 0
+    for (const [, log] of this.tables.syncLogs.entries()) {
+      if (log.status === 'failed' && clock.format(new Date(log.createdAt)) === today) todaySyncFailures += 1
+    }
+    failures.sort((left, right) => Date.parse(right.at) - Date.parse(left.at))
+    return { trend, pendingRewrite, todaySyncFailures, running, failures: failures.slice(0, 5) }
+  }
+
+  getArticleSyncStatus(articleId: ArticleId): ArticleSyncStatus {
+    let latest: SyncLogRecord | undefined
+    for (const [, log] of this.tables.syncLogs.entries()) {
+      if (log.articleId !== articleId || log.status === 'skipped') continue
+      if (!latest || log.createdAt > latest.createdAt) latest = log
+    }
+    if (!latest || latest.status === 'skipped') return { status: 'unsynced', database: null }
+    const task = this.tables.syncTasks.get(latest.taskId)
+    const database = task ? this.tables.syncTargets.get(task.targetId)?.database : undefined
+    return { status: latest.status, database: database ?? null }
+  }
+
+  listSyncLogsPage(taskId: SyncTaskId, page: number, pageSize: number) {
+    const items = [...this.tables.syncLogs.entries()].map(([, value]) => value)
+      .filter(log => log.taskId === taskId).sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+    const start = (page - 1) * pageSize
+    return { items: items.slice(start, start + pageSize), page, pageSize, total: items.length }
+  }
 
   ruleRevision(id: RuleRevisionId): RuleRevisionRecord | undefined { return this.tables.ruleRevisions.get(id) }
   site(id: SiteId): SiteRecord | undefined { return this.tables.sites.get(id) }
@@ -313,6 +455,34 @@ export class SiteCrawlerRepository {
   async updateTaskRun(id: TaskRunId, update: (run: TaskRunRecord) => TaskRunRecord): Promise<TaskRunRecord> {
     return this.tables.taskRuns.update(id, update)
   }
+  /** @param id - Owning collection task. @returns Outstanding and failed image counts. */
+  taskImageStatus(id: TaskId): { pending: number; failed: number } {
+    let pending = 0
+    let failed = 0
+    for (const [, article] of this.tables.articles.entries()) {
+      if (article.taskId !== id) continue
+      for (const image of article.images ?? []) {
+        if (image.status === 'pending') pending += 1
+        if (image.status === 'failed') failed += 1
+      }
+    }
+    return { pending, failed }
+  }
+
+  *pendingImages(): Iterable<[ArticleRecord, CrawlerImageJob]> {
+    for (const [, article] of this.tables.articles.entries()) {
+      for (const image of article.images ?? []) {
+        if (image.status === 'pending') yield [article, image]
+      }
+    }
+  }
+
+  /** Update only image work so concurrent rewrites preserve both results. */
+  async updateArticleImages(id: ArticleId, update: (article: ArticleRecord) => ArticleRecord): Promise<void> {
+    if (!this.tables.articles.get(id)) return
+    await this.tables.articles.update(id, update)
+  }
+
   async saveArticle(article: ArticleRecord): Promise<void> {
     if (this.hasArticle(article.siteId, article.sourceUrl)) return
     await this.tables.articles.put(article.id, article)
@@ -342,6 +512,13 @@ export class SiteCrawlerRepository {
         status: 'interrupted',
         finishedAt: new Date().toISOString(),
         failure: { kind: 'persistence', code: 'process-interrupted', detail: 'The crawler process stopped before this run completed', state: 'unchanged' },
+      }))
+    }
+    for (const [id, task] of this.tables.syncTasks.entries()) {
+      if (task.status !== 'running') continue
+      const now = new Date().toISOString()
+      await this.tables.syncTasks.update(id, latest => ({
+        ...latest, status: 'failed', detail: 'The application stopped before synchronization completed', finishedAt: now, updatedAt: now,
       }))
     }
     return recovered

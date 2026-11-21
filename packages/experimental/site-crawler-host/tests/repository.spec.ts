@@ -7,6 +7,9 @@ import {
   RuleId,
   RuleRevisionId,
   ArticleId,
+  SyncLogId,
+  SyncTargetId,
+  SyncTaskId,
   SITE_CRAWLER_CONTRACT_VERSION,
   parseCrawlRule,
   type SiteRecord,
@@ -14,6 +17,7 @@ import {
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import type { KvTable } from '@deepseek-ai/dsh-storage-domain'
 import { RepositoryError } from '../src/errors.ts'
+import { siteCrawlerDomainSpec } from '../src/domain.ts'
 import { SiteCrawlerRepository, type RepositoryTables } from '../src/repository.ts'
 
 class MemoryTable<K extends string, V> implements KvTable<K, V> {
@@ -43,6 +47,8 @@ function fixture(): { repository: SiteCrawlerRepository; tables: RepositoryTable
     sites: new MemoryTable(), rules: new MemoryTable(), ruleRevisions: new MemoryTable(), tasks: new MemoryTable(),
     taskRuns: new MemoryTable(), crawlRequests: new MemoryTable(), resources: new MemoryTable(), articles: new MemoryTable(),
     syncTargets: new MemoryTable(), fieldMappings: new MemoryTable(), syncRuns: new MemoryTable(),
+    crawlerSettings: new MemoryTable(), requestRates: new MemoryTable(), systemSettings: new MemoryTable(), rewritePrompts: new MemoryTable(),
+    syncTasks: new MemoryTable(), syncLogs: new MemoryTable(),
   }
   return { repository: new SiteCrawlerRepository(tables), tables }
 }
@@ -75,7 +81,37 @@ async function seedConfiguration(tables: RepositoryTables): Promise<void> {
   })
 }
 
+it('restores saved site watermark settings when reading SQLite records', () => {
+  const saved = {
+    ...site(),
+    watermarkDataUrl: 'data:image/png;base64,AA==',
+    watermarkName: 'logo.png',
+    watermarkPosition: 'tl',
+  }
+  const schema = siteCrawlerDomainSpec.tables.sites.valueSchema
+  expect(schema.parse(JSON.parse(JSON.stringify(saved)))).toEqual(saved)
+  expect(schema.parse(site())).toEqual(site())
+})
+
 describe('SiteCrawlerRepository', () => {
+  it('clears collected data while retaining site and rule configuration', async () => {
+    const { repository, tables } = fixture()
+    await seedConfiguration(tables)
+    const collectionTask = task()
+    await tables.tasks.put(collectionTask.id, collectionTask)
+    const targetId = SyncTargetId('target_1')
+    await repository.saveSyncTarget({ id: targetId, name: 'Target', host: 'localhost', port: 3306, database: 'cms', username: 'sync', password: '', createdAt: collectionTask.createdAt, updatedAt: collectionTask.updatedAt })
+
+    await repository.clearCollectedData()
+    await repository.clearCollectedData()
+
+    expect(repository.listTasks()).toEqual([])
+    expect(tables.sites.size).toBe(1)
+    expect(tables.rules.size).toBe(1)
+    expect(tables.ruleRevisions.size).toBe(1)
+    expect(tables.syncTargets.size).toBe(1)
+  })
+
   it('creates and updates records with optimistic revisions', async () => {
     const { repository } = fixture()
     await repository.saveSite(site(), null)
@@ -138,6 +174,21 @@ describe('SiteCrawlerRepository', () => {
     expect(repository.hasArticle(site().id, article.sourceUrl)).toBe(true)
   })
 
+  it('stores rewritten content independently of the collected content and type', async () => {
+    const { repository } = fixture()
+    const id = ArticleId('article_1')
+    const fields = { content: 'Original content', contentType: 'game' }
+    await repository.saveArticle({
+      id, taskId: null, runId: null, siteId: site().id, sourceUrl: 'https://downloads.example/game',
+      title: 'Example game', fields, rewriteStatus: 'raw', rewrittenContent: '', rewritePrompt: '',
+      createdAt: '2026-11-04T00:00:00.000Z',
+    })
+    await repository.saveArticleRewrite(id, 'done', 'Rewritten content', 'Game prompt')
+    expect(repository.listArticles()).toMatchObject([
+      { id, fields, rewrittenContent: 'Rewritten content', rewritePrompt: 'Game prompt', rewriteStatus: 'done' },
+    ])
+  })
+
   it('paginates, searches, and bulk deletes collected articles', async () => {
     const { repository } = fixture()
     const first = { id: ArticleId('article_1'), taskId: TaskId('task_1'), runId: null, siteId: site().id, sourceUrl: 'https://downloads.example/app/1', title: 'First', fields: { apkpgname: 'com.example.first' }, rewriteStatus: 'raw' as const, rewrittenContent: '', rewritePrompt: '', createdAt: '2026-11-04T00:00:00.000Z' }
@@ -163,6 +214,7 @@ describe('SiteCrawlerRepository', () => {
     const article = { id: ArticleId('article_legacy'), taskId: null, runId: null, siteId: site().id, sourceUrl, title: 'Legacy', fields: { title: 'Legacy' }, rewriteStatus: 'raw' as const, rewrittenContent: '', rewritePrompt: '', createdAt: timestamp }
     await repository.saveArticle(article)
     expect(repository.listTaskArticlesPage(taskId, 1, 10)).toMatchObject({ items: [article], total: 1 })
+    expect(repository.listRunArticles(runId)).toEqual([article])
   })
 
   it('deletes an unreferenced site and rejects stale or referenced deletion', async () => {
@@ -191,5 +243,24 @@ describe('SiteCrawlerRepository', () => {
     await tables.tasks.put(task('running').id, task('running'))
     expect(await repository.recoverInterrupted()).toBe(1)
     expect(repository.listTasks()[0]?.status).toBe('interrupted')
+  })
+
+  it('persists synchronization tasks and paginates per-record logs', async () => {
+    const { repository, tables } = fixture()
+    const timestamp = '2026-11-04T00:00:00.000Z'
+    const targetId = SyncTargetId('target_1')
+    const taskId = SyncTaskId('sync_task_1')
+    await tables.syncTargets.put(targetId, { id: targetId, name: 'Target', host: '127.0.0.1', port: 3306, database: 'cms', username: 'root', password: '', createdAt: timestamp, updatedAt: timestamp })
+    await repository.saveSyncTask({ id: taskId, name: 'Batch', targetId, scope: { mode: 'fixed', articleIds: [ArticleId('article_1')] }, categoryId: 12, categoryName: 'Android', status: 'queued', total: 0, processed: 0, succeeded: 0, failed: 0, skipped: 0, detail: '', createdAt: timestamp, updatedAt: timestamp, startedAt: null, finishedAt: null })
+    await repository.saveSyncLog({ id: SyncLogId('log_1'), taskId, articleId: ArticleId('article_1'), title: 'Example', sourceUrl: 'https://downloads.example/1', categoryId: 12, contentId: 21, status: 'succeeded', detail: '', createdAt: timestamp })
+    expect(repository.listSyncTasks()).toHaveLength(1)
+    expect(repository.listSyncLogsPage(taskId, 1, 10)).toMatchObject({ total: 1, items: [{ contentId: 21 }] })
+    expect(repository.getArticleSyncStatus(ArticleId('article_1'))).toEqual({ status: 'succeeded', database: 'cms' })
+    expect(repository.getArticleSyncStatus(ArticleId('other_article'))).toEqual({ status: 'unsynced', database: null })
+    await repository.saveSyncLog({ id: SyncLogId('log_2'), taskId, articleId: ArticleId('article_1'), title: 'Example', sourceUrl: 'https://downloads.example/1', categoryId: 12, contentId: null, status: 'failed', detail: 'Insert failed', createdAt: '2026-11-05T00:00:00.000Z' })
+    expect(repository.getArticleSyncStatus(ArticleId('article_1'))).toEqual({ status: 'failed', database: 'cms' })
+    await repository.clearSyncLogs(taskId)
+    expect(repository.listSyncLogsPage(taskId, 1, 10).total).toBe(0)
+    expect(repository.getArticleSyncStatus(ArticleId('article_1'))).toEqual({ status: 'unsynced', database: null })
   })
 })

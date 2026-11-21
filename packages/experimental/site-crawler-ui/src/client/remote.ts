@@ -1,11 +1,12 @@
 /** Client contribution for the Host's source-reflected Remote methods. */
+import type { RewritePromptSettings } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { z, type ZodType } from 'zod'
 import { createTypertRemoteInfo } from '@deepseek-ai/dsh-typert-protocol/remote-info'
 import type { RemoteResult, TypertRemoteCodecSpec } from '@deepseek-ai/dsh-typert-protocol'
 import type {
   DetailSourceTestRequest, DetailSourceTestResult, ListSourceTestRequest, ListSourceTestResult, PythonRuleRunRequest, PythonRuleRunResult, RuleId, RulePage, RuleRecord, RuleRevisionRecord, RuleTestRequest, RuleTestResult, SiteId, SiteRecord,
-  ArticleId, ArticlePage, ArticleDeleteResult, ResourcePage, TaskId, TaskRecord, ResourceRecord, ArticleRecord,
-  SyncTargetId, SyncTargetRecord, SyncTargetSummary, FieldMappingId, FieldMappingRecord, MysqlColumn, SyncResult, SyncRunRecord,
+  CrawlerSystemSettings, CrawlerOverview, LocalQueryResult, ArticleId, ArticleSyncStatus, ArticlePage, ArticleDeleteResult, ResourceId, ResourcePage, TaskId, TaskRecord, TaskRunId, ResourceRecord, ArticleRecord,
+  SyncTargetId, SyncTargetRecord, SyncTargetSummary, FieldMappingId, FieldMappingRecord, MysqlCategory, MysqlColumn, SyncResult, SyncRunRecord, SyncTaskId, SyncTaskRecord, SyncLogPage, TaskRunRecord,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 
 export interface SiteCrawlerSnapshot {
@@ -18,9 +19,18 @@ export interface SiteCrawlerSnapshot {
   readonly syncTargets: readonly SyncTargetSummary[]
   readonly fieldMappings: readonly FieldMappingRecord[]
   readonly syncRuns: readonly SyncRunRecord[]
+  readonly taskRuns: readonly TaskRunRecord[]
+  readonly syncTasks: readonly SyncTaskRecord[]
 }
 
 export interface SiteCrawlerRemoteClient {
+  retryTaskImages(id: TaskId): Promise<RemoteResult<void>>
+  getSystemSettings(): Promise<RemoteResult<CrawlerSystemSettings>>
+  saveSystemSettings(settings: CrawlerSystemSettings): Promise<RemoteResult<CrawlerSystemSettings>>
+  getOverview(timeZone: string): Promise<RemoteResult<CrawlerOverview>>
+  queryLocalData(sql: string): Promise<RemoteResult<LocalQueryResult>>
+  readRewritePrompts(): Promise<RemoteResult<RewritePromptSettings>>
+  saveRewritePrompts(settings: RewritePromptSettings): Promise<RemoteResult<RewritePromptSettings>>
   snapshot(): Promise<RemoteResult<SiteCrawlerSnapshot>>
   saveSite(site: SiteRecord, expectedRevision: number | null): Promise<RemoteResult<SiteRecord>>
   deleteSite(id: SiteId, expectedRevision: number): Promise<RemoteResult<void>>
@@ -41,10 +51,15 @@ export interface SiteCrawlerRemoteClient {
   articlesFor(siteId: SiteId): Promise<RemoteResult<readonly ArticleRecord[]>>
   listArticlesPage(page: number, pageSize: number, siteId: SiteId | null, keyword: string): Promise<RemoteResult<ArticlePage>>
   listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number): Promise<RemoteResult<ArticlePage>>
+  listRunArticles(runId: TaskRunId): Promise<RemoteResult<readonly ArticleRecord[]>>
   deleteArticles(ids: readonly ArticleId[]): Promise<RemoteResult<number>>
   deleteArticlesWithImages(ids: readonly ArticleId[]): Promise<RemoteResult<ArticleDeleteResult>>
+  clearCollectedData(): Promise<RemoteResult<void>>
   clearTaskArticles(taskId: TaskId): Promise<RemoteResult<ArticleDeleteResult>>
-  saveArticleRewrite(id: ArticleId, status: ArticleRecord['rewriteStatus'], content: string, prompt: string): Promise<RemoteResult<ArticleRecord>>
+  rewriteArticle(id: ArticleId, promptId: string, contentType: 'software' | 'game'): Promise<RemoteResult<ArticleRecord>>
+  readResourceImage(id: ResourceId): Promise<RemoteResult<string>>
+  openResourceDirectory(id: ResourceId): Promise<RemoteResult<void>>
+  deleteResource(id: ResourceId): Promise<RemoteResult<void>>
   listResourcesPage(page: number, pageSize: number, siteId: SiteId | null, kind: ResourceRecord['kind'] | null, keyword: string): Promise<RemoteResult<ResourcePage>>
   saveSyncTarget(target: SyncTargetRecord): Promise<RemoteResult<SyncTargetSummary>>
   deleteSyncTarget(id: SyncTargetId): Promise<RemoteResult<void>>
@@ -53,6 +68,12 @@ export interface SiteCrawlerRemoteClient {
   saveFieldMapping(mapping: FieldMappingRecord): Promise<RemoteResult<FieldMappingRecord>>
   deleteFieldMapping(id: FieldMappingId): Promise<RemoteResult<void>>
   syncArticles(targetId: SyncTargetId): Promise<RemoteResult<SyncResult>>
+  listMysqlCategories(targetId: SyncTargetId): Promise<RemoteResult<readonly MysqlCategory[]>>
+  saveSyncTask(task: SyncTaskRecord): Promise<RemoteResult<SyncTaskRecord>>
+  deleteSyncTask(id: SyncTaskId): Promise<RemoteResult<void>>
+  startSyncTask(id: SyncTaskId): Promise<RemoteResult<SyncTaskRecord>>
+  getArticleSyncStatus(articleId: ArticleId): Promise<RemoteResult<ArticleSyncStatus>>
+  listSyncLogsPage(taskId: SyncTaskId, page: number, pageSize: number): Promise<RemoteResult<SyncLogPage>>
 }
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -80,6 +101,13 @@ export const siteCrawlerRemote = createTypertRemoteInfo({
   package: '@deepseek-ai/dsh-experimental-site-crawler-remote',
   methods: {
     'siteCrawler/snapshot': unary([]),
+    'siteCrawler/retryTaskImages': unary([parameter('id', string)], voidResult),
+    'siteCrawler/getSystemSettings': unary([]),
+    'siteCrawler/saveSystemSettings': unary([parameter('settings', record)]),
+    'siteCrawler/getOverview': unary([parameter('timeZone', string)]),
+    'siteCrawler/queryLocalData': unary([parameter('sql', string)]),
+    'siteCrawler/readRewritePrompts': unary([]),
+    'siteCrawler/saveRewritePrompts': unary([parameter('settings', record)]),
     'siteCrawler/saveSite': unary([parameter('site', record), parameter('expectedRevision', nullableNumber)]),
     'siteCrawler/deleteSite': unary([parameter('id', string), parameter('expectedRevision', number)], voidResult),
     'siteCrawler/saveRule': unary([parameter('rule', record), parameter('expectedRevision', nullableNumber)]),
@@ -99,10 +127,15 @@ export const siteCrawlerRemote = createTypertRemoteInfo({
     'siteCrawler/articlesFor': unary([parameter('siteId', string)]),
     'siteCrawler/listArticlesPage': unary([parameter('page', number), parameter('pageSize', number), parameter('siteId', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#nullableId', z.string().nullable())), parameter('keyword', string)]),
     'siteCrawler/listTaskArticlesPage': unary([parameter('taskId', string), parameter('page', number), parameter('pageSize', number)]),
+    'siteCrawler/listRunArticles': unary([parameter('runId', string)]),
     'siteCrawler/deleteArticles': unary([parameter('ids', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#articleIds', z.array(z.string())))]),
     'siteCrawler/deleteArticlesWithImages': unary([parameter('ids', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#articleIdsWithImages', z.array(z.string())))]),
+    'siteCrawler/clearCollectedData': unary([], voidResult),
     'siteCrawler/clearTaskArticles': unary([parameter('taskId', string)]),
-    'siteCrawler/saveArticleRewrite': unary([parameter('id', string), parameter('status', string), parameter('content', string), parameter('prompt', string)]),
+    'siteCrawler/rewriteArticle': unary([parameter('id', string), parameter('promptId', string), parameter('contentType', string)]),
+    'siteCrawler/readResourceImage': unary([parameter('id', string)], string),
+    'siteCrawler/openResourceDirectory': unary([parameter('id', string)], voidResult),
+    'siteCrawler/deleteResource': unary([parameter('id', string)], voidResult),
     'siteCrawler/listResourcesPage': unary([parameter('page', number), parameter('pageSize', number), parameter('siteId', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#nullableId', z.string().nullable())), parameter('kind', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#nullableResourceKind', z.enum(['image', 'apk', 'xapk', 'json']).nullable())), parameter('keyword', string)]),
     'siteCrawler/saveSyncTarget': unary([parameter('target', record)]),
     'siteCrawler/deleteSyncTarget': unary([parameter('id', string)], voidResult),
@@ -111,5 +144,11 @@ export const siteCrawlerRemote = createTypertRemoteInfo({
     'siteCrawler/saveFieldMapping': unary([parameter('mapping', record)]),
     'siteCrawler/deleteFieldMapping': unary([parameter('id', string)], voidResult),
     'siteCrawler/syncArticles': unary([parameter('targetId', string)]),
+    'siteCrawler/listMysqlCategories': unary([parameter('targetId', string)]),
+    'siteCrawler/saveSyncTask': unary([parameter('task', record)]),
+    'siteCrawler/deleteSyncTask': unary([parameter('id', string)], voidResult),
+    'siteCrawler/startSyncTask': unary([parameter('id', string)]),
+    'siteCrawler/getArticleSyncStatus': unary([parameter('articleId', string)]),
+    'siteCrawler/listSyncLogsPage': unary([parameter('taskId', string), parameter('page', number), parameter('pageSize', number)]),
   },
 }, z)

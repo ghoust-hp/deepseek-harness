@@ -1,13 +1,14 @@
 /** MySQL 5.7 target inspection and bounded article synchronization. */
 import { randomUUID } from 'node:crypto'
 import mysql, { type ConnectionOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise'
-import { SyncRunId, type ArticleRecord, type FieldMappingRecord, type MysqlColumn, type SyncResult, type SyncTargetId, type SyncTargetRecord } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { SyncLogId, SyncRunId, type ArticleRecord, type FieldMappingRecord, type MysqlCategory, type MysqlColumn, type SyncResult, type SyncTargetId, type SyncTargetRecord, type SyncTaskRecord } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { RepositoryError } from './errors.ts'
 import { SiteCrawlerRepository } from './repository.ts'
 
 type TableRow = RowDataPacket & { TABLE_NAME: string }
 type ColumnRow = RowDataPacket & { COLUMN_NAME: string; COLUMN_TYPE: string; COLUMN_COMMENT: string; IS_NULLABLE: 'YES' | 'NO'; COLUMN_DEFAULT: string | null }
-const SUPPORTED_TABLES = ['v9_download_cg', 'v9_download_cg_data'] as const
+const SUPPORTED_TABLES = ['v9_download_cg', 'v9_download_cg_data', 'v9_category'] as const
+const MAPPING_TABLES = ['v9_download_cg', 'v9_download_cg_data'] as const
 
 /**
  * Replace the legacy category-name mapping that cannot be inserted into MySQL's integer `catid` column.
@@ -28,13 +29,18 @@ function basicArticleValue(article: ArticleRecord, source: string): string {
   if (source === 'unix:createdAt') return String(Math.floor(new Date(article.createdAt).getTime() / 1000))
   if (source === 'unix:now') return String(Math.floor(Date.now() / 1000))
   if (source === 'content:255') return basicArticleValue(article, 'fields.content').slice(0, 255)
-  if (source === 'rewrite:content') return basicArticleValue(article, 'fields.rewritten') || basicArticleValue(article, 'fields.content')
+  if (source === 'rewrite:content') return article.rewrittenContent || basicArticleValue(article, 'fields.content')
   if (source === 'sourceUrl') return article.sourceUrl
   if (source === 'title') return article.title
   if (source === 'createdAt') return article.createdAt
   const key = source.startsWith('fields.') ? source.slice(7) : source
   const value = article.fields[key]
   return typeof value === 'string' ? value : value?.join(',') ?? ''
+}
+
+function articleCategory(article: ArticleRecord): string {
+  const value = article.fields.catType
+  return (typeof value === 'string' ? value : value?.[0] ?? '').trim() || '未分类'
 }
 
 /** Owns live MySQL connections; every operation closes its connection before settling. */
@@ -55,7 +61,7 @@ export class MysqlSyncService {
   }
 
   async columns(targetId: SyncTargetId, table: string): Promise<readonly MysqlColumn[]> {
-    if (!SUPPORTED_TABLES.includes(table as typeof SUPPORTED_TABLES[number])) throw new RepositoryError('invalid-transition', `Table ${table} is not supported`)
+    if (!MAPPING_TABLES.includes(table as typeof MAPPING_TABLES[number])) throw new RepositoryError('invalid-transition', `Table ${table} is not supported`)
     const target = this.requireTarget(targetId)
     const connection = await mysql.createConnection(options(target))
     try {
@@ -67,13 +73,23 @@ export class MysqlSyncService {
     } finally { await connection.end() }
   }
 
+  async categories(targetId: SyncTargetId): Promise<readonly MysqlCategory[]> {
+    const connection = await mysql.createConnection(options(this.requireTarget(targetId)))
+    try {
+      const [rows] = await connection.query<(RowDataPacket & { catid: number; catname: string; parentid: number })[]>(
+        'SELECT catid, catname, parentid FROM v9_category ORDER BY listorder, catid',
+      )
+      return rows.map(row => ({ id: Number(row.catid), name: row.catname, parentId: Number(row.parentid) }))
+    } finally { await connection.end() }
+  }
+
   async synchronize(targetId: SyncTargetId): Promise<SyncResult> {
     const target = this.requireTarget(targetId)
     const persistedMappings = this.repository.listFieldMappings().filter(mapping => mapping.targetId === targetId)
     const normalizedMappings = persistedMappings.map(normalizeFieldMapping)
     const mappings = [...normalizedMappings]
-      .sort((left, right) => SUPPORTED_TABLES.indexOf(left.table as typeof SUPPORTED_TABLES[number]) - SUPPORTED_TABLES.indexOf(right.table as typeof SUPPORTED_TABLES[number]))
-    if (mappings.length !== 2 || !SUPPORTED_TABLES.every(table => mappings.some(mapping => mapping.table === table))) {
+      .sort((left, right) => MAPPING_TABLES.indexOf(left.table as typeof MAPPING_TABLES[number]) - MAPPING_TABLES.indexOf(right.table as typeof MAPPING_TABLES[number]))
+    if (mappings.length !== 2 || !MAPPING_TABLES.every(table => mappings.some(mapping => mapping.table === table))) {
       throw new RepositoryError('missing-record', 'Both v9_download_cg and v9_download_cg_data mappings are required')
     }
     for (const [index, mapping] of normalizedMappings.entries()) {
@@ -90,7 +106,7 @@ export class MysqlSyncService {
         try {
           let contentId = 0
           for (const mapping of mappings) {
-            const result = await this.insert(connection, mapping, article, contentId)
+            const result = await this.insert(connection, mapping, article, contentId, 0, target.imageOrigin)
             if (mapping.table === 'v9_download_cg') contentId = result.insertId
           }
           await connection.commit()
@@ -108,35 +124,126 @@ export class MysqlSyncService {
     return { run }
   }
 
+  async executeTask(task: SyncTaskRecord): Promise<void> {
+    const mappings = this.repository.listFieldMappings().filter(mapping => mapping.targetId === task.targetId)
+      .map(normalizeFieldMapping)
+      .sort((left, right) => MAPPING_TABLES.indexOf(left.table as typeof MAPPING_TABLES[number]) - MAPPING_TABLES.indexOf(right.table as typeof MAPPING_TABLES[number]))
+    if (mappings.length !== 2 || !MAPPING_TABLES.every(table => mappings.some(mapping => mapping.table === table))) {
+      await this.failTask(task, 'Both v9_download_cg and v9_download_cg_data mappings are required')
+      return
+    }
+    const scope = task.scope
+    const articles = scope.mode === 'batch'
+      ? this.repository.listRunArticles(scope.runId)
+      : this.repository.articles(scope.articleIds)
+    let connection: mysql.Connection | undefined
+    try {
+      const target = this.requireTarget(task.targetId)
+      connection = await mysql.createConnection(options(target))
+      const categoryIds = task.categoryMappings?.map(mapping => mapping.targetCategoryId) ?? [task.categoryId]
+      const [categoryRows] = await connection.query<(RowDataPacket & { catid: number })[]>('SELECT catid FROM v9_category WHERE catid IN (?)', [categoryIds])
+      const availableCategoryIds = new Set(categoryRows.map(row => Number(row.catid)))
+      const missingCategoryId = categoryIds.find(id => !availableCategoryIds.has(id))
+      if (missingCategoryId !== undefined) throw new RepositoryError('missing-record', `Target category ${String(missingCategoryId)} no longer exists`)
+      await this.repository.updateSyncTask(task.id, current => ({ ...current, total: articles.length, updatedAt: new Date().toISOString() }))
+      for (const article of articles) await this.syncOne(connection, task, mappings, article, target.imageOrigin)
+      const current = this.repository.syncTask(task.id)!
+      const status = current.failed === 0 ? 'completed' : current.succeeded === 0 ? 'failed' : 'partial'
+      await this.repository.updateSyncTask(task.id, latest => ({ ...latest, status, finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }))
+    } catch (error) {
+      await this.repository.updateSyncTask(task.id, current => ({
+        ...current, status: 'failed', detail: error instanceof Error ? error.message : String(error),
+        finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      }))
+    } finally { await connection?.end() }
+  }
+
+  private async failTask(task: SyncTaskRecord, detail: string): Promise<void> {
+    const now = new Date().toISOString()
+    await this.repository.updateSyncTask(task.id, current => ({ ...current, status: 'failed', detail, finishedAt: now, updatedAt: now }))
+  }
+
+  private async syncOne(connection: mysql.Connection, task: SyncTaskRecord, mappings: readonly FieldMappingRecord[], article: ArticleRecord, imageOrigin: string | undefined): Promise<void> {
+    let status: 'succeeded' | 'failed' | 'skipped' = 'succeeded'
+    let detail = ''
+    let contentId: number | null = null
+    const sourceCategory = articleCategory(article)
+    const categoryId = task.categoryMappings?.find(mapping => mapping.sourceCategory === sourceCategory)?.targetCategoryId ?? task.categoryId
+    try {
+      const [existing] = await connection.query<RowDataPacket[]>(
+        'SELECT id FROM v9_download_cg WHERE ori_url = ? OR contenturl = ? LIMIT 1', [article.sourceUrl, article.sourceUrl],
+      )
+      if (existing.length > 0) {
+        status = 'skipped'; detail = 'Target database already contains this source URL'
+      } else {
+        await connection.beginTransaction()
+        for (const mapping of mappings) {
+          const result = await this.insert(connection, mapping, article, contentId ?? 0, categoryId, imageOrigin)
+          if (mapping.table === 'v9_download_cg') contentId = result.insertId
+        }
+        await connection.commit()
+      }
+    } catch (error) {
+      await connection.rollback().catch(() => undefined)
+      status = 'failed'; detail = error instanceof Error ? error.message : String(error)
+    }
+    const now = new Date().toISOString()
+    await this.repository.saveSyncLog({
+      id: SyncLogId(randomUUID()), taskId: task.id, articleId: article.id, title: article.title, sourceUrl: article.sourceUrl,
+      categoryId, contentId, status, detail, createdAt: now,
+    })
+    await this.repository.updateSyncTask(task.id, current => ({
+      ...current, processed: current.processed + 1,
+      succeeded: current.succeeded + (status === 'succeeded' ? 1 : 0),
+      failed: current.failed + (status === 'failed' ? 1 : 0),
+      skipped: current.skipped + (status === 'skipped' ? 1 : 0),
+      detail: status === 'failed' && !current.detail ? detail : current.detail, updatedAt: now,
+    }))
+  }
+
   private requireTarget(id: SyncTargetId): SyncTargetRecord {
     const target = this.repository.syncTarget(id)
     if (!target) throw new RepositoryError('missing-record', `Sync target ${id} does not exist`)
     return target
   }
 
-  private articleValue(article: ArticleRecord, source: string, contentId: number): string | number {
+  private articleValue(article: ArticleRecord, source: string, contentId: number, imageOrigin: string | undefined): string | number {
     if (source === 'parent:id') return contentId
     const resources = this.repository.listResources().filter(resource => resource.detailUrl === article.sourceUrl)
     if (source === 'resource:apk') return resources.find(resource => resource.kind === 'apk' || resource.kind === 'xapk')?.relativePath ?? ''
-    if (source === 'resource:thumb') {
+    const imageUrl = (path: string) => {
+      if (!imageOrigin) return path
+      // Downloaded images use <site>/pics/<year>/<month-day>/<filename>.
+      const segments = path.split('/')
+      const relativeSegments = segments[1] === 'pics' ? segments.slice(2) : segments
+      return `${new URL(imageOrigin).origin}/uploadfile/${relativeSegments.map(encodeURIComponent).join('/')}`
+    }
+    if (source === 'resource:thumb' || (source === 'fields.thumb' && imageOrigin)) {
       const thumbUrl = basicArticleValue(article, 'fields.thumb')
-      return resources.find(resource => resource.sourceUrl === thumbUrl)?.relativePath ?? thumbUrl
+      const thumbnail = resources.find(resource => resource.kind === 'image' && resource.sourceUrl === thumbUrl)
+      return thumbnail ? imageUrl(thumbnail.relativePath) : thumbUrl
     }
     if (source === 'resource:photos-json') {
       const thumbUrl = basicArticleValue(article, 'fields.thumb')
       const title = basicArticleValue(article, 'fields.apptitle') || article.title
       const photos = resources.filter(resource => resource.kind === 'image' && resource.sourceUrl !== thumbUrl)
-      return JSON.stringify(Object.fromEntries(photos.map((resource, index) => [String(index), { alt: `${title}${index + 1}`, url: resource.relativePath }])))
+      return JSON.stringify(Object.fromEntries(photos.map((resource, index) => [String(index), { alt: `${title}${index + 1}`, url: imageUrl(resource.relativePath) }])))
     }
     return basicArticleValue(article, source)
   }
 
-  private async insert(connection: mysql.Connection, mapping: FieldMappingRecord, article: ArticleRecord, contentId: number): Promise<ResultSetHeader> {
+  private async insert(connection: mysql.Connection, mapping: FieldMappingRecord, article: ArticleRecord, contentId: number, categoryId: number, imageOrigin: string | undefined): Promise<ResultSetHeader> {
     const entries = Object.entries(mapping.fields)
+    if (entries.some(([, source]) => ['resource:thumb', 'resource:photos-json', 'fields.thumb', 'rewrite:content', 'fields.content', 'content:255'].includes(source))
+      && article.images?.some(image => image.status !== 'done')) {
+      throw new RepositoryError('invalid-transition', '图片尚未就绪，请等待下载完成或重试失败图片')
+    }
     if (!entries.length) throw new RepositoryError('invalid-transition', `Mapping for ${mapping.table} has no fields`)
     const columns = entries.map(([column]) => mysql.escapeId(column)).join(', ')
     const placeholders = entries.map(() => '?').join(', ')
-    const values = entries.map(([, source]) => this.articleValue(article, source, contentId))
+    const values = entries.map(([column, source]) => mapping.table === 'v9_download_cg' && column === 'catid'
+      ? categoryId
+      : this.articleValue(article, source, contentId, imageOrigin))
     const [result] = await connection.execute<ResultSetHeader>(`INSERT INTO ${mysql.escapeId(mapping.table)} (${columns}) VALUES (${placeholders})`, values)
     return result
   }

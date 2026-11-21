@@ -3,7 +3,7 @@ import { useState } from 'react'
 import './reference.css'
 import './crawler-table.css'
 import {
-  Download, ShieldCheck, CheckCircle2,
+  ShieldCheck, CheckCircle2, CircleX, TriangleAlert,
 } from 'lucide-react'
 import { cx } from './ui.tsx'
 import { StoreProvider, useStore } from './store.tsx'
@@ -15,12 +15,14 @@ import Storage from './pages/Storage.tsx'
 import Rewrite from './pages/Rewrite.tsx'
 import Sync from './pages/Sync.tsx'
 import SyncTasks from './pages/SyncTasks.tsx'
+import DataQuery from './pages/DataQuery.tsx'
 import Settings from './pages/Settings.tsx'
 import { selectCrawlerPage, useCrawlerPage, type CrawlerPageId } from '../navigation.ts'
 import type { SiteCrawlerRemoteClient } from '../remote.ts'
 
 type PageId = CrawlerPageId
 const META: Record<PageId, { label: string; title: string; desc: string; tabs?: string[] }> = {
+  query: { label: '数据查询', title: '数据查询', desc: '本地 SQLite 数据库' },
   overview: { label: '采集概览', title: '采集中心 · 概览', desc: '全流程运行状态' },
   sites: { label: '站点配置', title: '站点配置', desc: '维护采集站点基础信息与水印' },
   rules: { label: '采集规则', title: '采集规则', desc: '按站点分别配置列表页与详情页采集规则' },
@@ -29,17 +31,17 @@ const META: Record<PageId, { label: string; title: string; desc: string; tabs?: 
   rewrite: { label: 'AI 仿写', title: 'AI 仿写', desc: '对采集到的详情内容进行仿写' },
   sources: { label: '数据源配置', title: '数据源配置', desc: '维护目标数据库连接与字段映射' },
   sync: { label: '数据同步', title: '数据同步', desc: '创建同步任务并查看执行结果' },
-  settings: { label: '设置', title: '系统设置', desc: '管理仿写提示词与代理 IP', tabs: ['仿写提示词', '代理 IP'] },
+  settings: { label: '设置', title: '系统设置', desc: '管理提示词、代理 IP 和采集数据', tabs: ['仿写提示词', '代理 IP', '系统配置'] },
 }
 export default function App({ crawler, pickDirectory }: { readonly crawler: SiteCrawlerRemoteClient; readonly pickDirectory: () => Promise<string | null> }) {
   return (
     <StoreProvider crawler={crawler} pickDirectory={pickDirectory}>
-      <Shell />
+      <Shell crawler={crawler} />
     </StoreProvider>
   )
 }
 
-function Shell() {
+function Shell({ crawler }: { crawler: SiteCrawlerRemoteClient }) {
   const store = useStore()
   const page = useCrawlerPage()
   const [tab, setTab] = useState(0)
@@ -49,8 +51,8 @@ function Shell() {
     setTab(t)
   }
   return (
-    <div className="flex h-full min-h-0 overflow-hidden bg-white">
-      <main className="flex min-w-0 flex-1 flex-col">
+    <div className="crawler-reference flex h-full min-h-0 overflow-hidden bg-white">
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className={cx('flex items-start justify-between border-b border-line px-7 pt-4', !cur.tabs && 'pb-3.5')}>
           <div>
             <div className="flex items-center gap-3">
@@ -68,12 +70,11 @@ function Shell() {
               </div>
             )}
           </div>
-          <button className="mt-0.5 flex h-9 items-center gap-1.5 rounded-full border border-line px-4 text-[13.5px] hover:bg-[#f7f7f8]">运行日志 <Download className="size-3.5" /></button>
         </header>
 
-        <div className="scroll-thin flex-1 overflow-y-auto bg-[#fcfcfd]">
-          <div className="mx-auto max-w-[1280px] px-7 py-6">
-            {page === 'overview' && <Overview go={go} />}
+        <div className="crawler-page-viewport scroll-thin flex-1 overflow-y-auto bg-[#fcfcfd]">
+          <div className={`mx-auto max-w-[1280px] px-7 py-6 ${page === 'overview' ? '' : 'crawler-inner-ui'}`}>
+            {page === 'overview' && <Overview go={go} crawler={crawler} />}
             {page === 'sites' && <Sites />}
             {page === 'rules' && <Rules tab={tab} setTab={setTab} />}
             {page === 'tasks' && <Tasks />}
@@ -81,6 +82,7 @@ function Shell() {
             {page === 'rewrite' && <Rewrite />}
             {page === 'sources' && <Sync />}
             {page === 'sync' && <SyncTasks />}
+            {page === 'query' && <DataQuery />}
             {page === 'settings' && <Settings tab={tab} />}
           </div>
         </div>
@@ -88,8 +90,11 @@ function Shell() {
       </main>
 
       {store.toast && (
-        <div className="fixed top-5 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-xl bg-ink px-4 py-2.5 text-[13px] text-white shadow-lg">
-          <CheckCircle2 className="size-4 text-[#7ee2a8]" /> {store.toast}
+        <div role={store.toast.tone === 'error' ? 'alert' : 'status'} className="fixed top-5 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-xl bg-ink px-4 py-2.5 text-[13px] text-white shadow-lg">
+          {store.toast.tone === 'error' ? <CircleX aria-hidden="true" className="size-4 shrink-0 text-[#ff8f86]" />
+            : store.toast.tone === 'warning' ? <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-[#ffd184]" />
+            : <CheckCircle2 aria-hidden="true" className="size-4 shrink-0 text-[#7ee2a8]" />}
+          {store.toast.message}
         </div>
       )}
     </div>

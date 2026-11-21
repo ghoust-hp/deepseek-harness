@@ -11,6 +11,7 @@ export interface DownloadRequest {
   readonly maxBytes: number
   readonly signal?: AbortSignal
   readonly policy: UrlPolicy
+  readonly transform?: (path: string) => Promise<Buffer>
   readonly fetchImpl?: typeof fetch
 }
 export interface DownloadResult { readonly path: string; readonly sizeBytes: number; readonly sha256: string; readonly finalUrl: string }
@@ -45,7 +46,7 @@ export async function downloadResource(request: DownloadRequest): Promise<Downlo
   const declared = Number(response.headers.get('content-length'))
   if (Number.isFinite(declared) && declared > request.maxBytes) throw new Error('Download exceeds the configured size limit')
   const file = await open(temporary, 'wx')
-  const hash = createHash('sha256')
+  let hash = createHash('sha256')
   let sizeBytes = 0
   try {
     const reader = response.body.getReader()
@@ -62,9 +63,24 @@ export async function downloadResource(request: DownloadRequest): Promise<Downlo
     }
     await file.sync()
     await file.close()
+    if (request.transform) {
+      const transformed = await request.transform(temporary)
+      if (transformed.byteLength > request.maxBytes) throw new Error('处理后的图片超过大小限制')
+      request.signal?.throwIfAborted()
+      const output = await open(temporary, 'w')
+      try {
+        await output.writeFile(transformed)
+        await output.sync()
+      } finally {
+        await output.close()
+      }
+      sizeBytes = transformed.byteLength
+      hash = createHash('sha256').update(transformed)
+    }
+    const sha256 = hash.digest('hex')
     await link(temporary, destination)
     await safeUnlink(temporary)
-    return { path: destination, sizeBytes, sha256: hash.digest('hex'), finalUrl: current.href }
+    return { path: destination, sizeBytes, sha256, finalUrl: current.href }
   } catch (error) {
     await file.close().catch(() => undefined)
     await safeUnlink(temporary)

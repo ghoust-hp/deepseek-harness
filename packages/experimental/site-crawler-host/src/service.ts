@@ -1,11 +1,18 @@
 /** Host-owned task supervision over durable state and a replaceable engine. */
 import { randomUUID } from 'node:crypto'
-import { unlink } from 'node:fs/promises'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { availableParallelism } from 'node:os'
+import { constants } from 'node:fs'
+import { open, realpath, unlink } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   ArticleId,
+  resolveCrawlerConcurrency,
   ResourceId,
+  SyncTaskId,
   TaskRunId,
+  type ArticleRecord,
+  type CrawlerImageJob,
   type CrawlerEngine,
   type PythonRuleRunRequest,
   type PythonRuleRunResult,
@@ -15,9 +22,11 @@ import {
   type TaskId,
   type TaskRecord,
   type TaskRunRecord,
+  type SyncTaskRecord,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { SandboxProvider } from '@deepseek-ai/dsh-sandbox'
+import { openNativePath } from '@deepseek-ai/dsh-native-command'
 import { RepositoryError } from './errors.ts'
 import { runPythonRule } from './python-rule-runner.ts'
 import { SiteCrawlerRepository } from './repository.ts'
@@ -26,12 +35,22 @@ import { MysqlSyncService } from './mysql-sync.ts'
 interface ActiveRun {
   readonly runId: TaskRunId
   readonly completion: Promise<void>
+  readonly controller: AbortController
   intent: 'run' | 'pause' | 'cancel'
 }
 
 /** Coordinates lifecycle commands while the repository remains the data owner. */
 export class SiteCrawlerService implements SiteCrawlerHost {
   private readonly active = new Map<TaskId, ActiveRun>()
+  private resourceDeletion = Promise.resolve()
+  private readonly imageController = new AbortController()
+  private readonly imageDownloads = new Map<string, Promise<void>>()
+  private readonly automaticConcurrency = resolveCrawlerConcurrency(availableParallelism())
+  private clearingData = false
+  private pendingDataOperations = 0
+  private readonly rewriteController = new AbortController()
+  private readonly activeRewrites = new Map<ArticleId, Promise<unknown>>()
+  private readonly activeSync = new Map<SyncTaskId, Promise<void>>()
   private readonly mysqlSync: MysqlSyncService
 
   constructor(
@@ -39,7 +58,84 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     private readonly engine: CrawlerEngine,
     private readonly subprocess: SubprocessRuntime,
     private readonly sandbox: SandboxProvider,
-  ) { this.mysqlSync = new MysqlSyncService(repository) }
+    private readonly generateArticleRewrite: (prompt: string, signal: AbortSignal) => Promise<string>,
+  ) {
+    this.mysqlSync = new MysqlSyncService(repository)
+    this.engine.setDetailConcurrency(repository.getSystemSettings().detailConcurrency || this.automaticConcurrency.detail)
+  }
+
+  retryTaskImages: SiteCrawlerHost['retryTaskImages'] = id => this.withDataOperation(async () => {
+    for (const article of this.repository.listArticles()) {
+      if (article.taskId !== id || !article.images?.some(image => image.status === 'failed')) continue
+      await this.repository.updateArticleImages(article.id, current => ({
+        ...current, images: current.images?.map(image => image.status === 'failed' ? { ...image, status: 'pending', error: undefined } : image),
+      }))
+    }
+    this.resumeImages()
+  })
+
+  /** Resume persisted downloads on startup and after committing new articles. */
+  resumeImages(): void {
+    if (this.imageController.signal.aborted || this.clearingData) return
+    const limit = this.repository.getSystemSettings().imageConcurrency || this.automaticConcurrency.images
+    if (this.imageDownloads.size >= limit) return
+    for (const [article, image] of this.repository.pendingImages()) {
+      const jobKey = JSON.stringify([article.id, image.url])
+      if (this.imageDownloads.has(jobKey)) continue
+      const download = this.downloadQueuedImage(article, image).then(
+        () => {
+          this.imageDownloads.delete(jobKey)
+          this.resumeImages()
+        },
+        error => {
+          this.imageDownloads.delete(jobKey)
+          console.error('采集图片队列停止', error)
+        },
+      )
+      this.imageDownloads.set(jobKey, download)
+      if (this.imageDownloads.size >= limit) return
+    }
+  }
+
+  private async downloadQueuedImage(article: ArticleRecord, image: CrawlerImageJob): Promise<void> {
+    const stop = this.imageController.signal
+    let result: CrawlerImageJob
+    try {
+      const site = this.repository.site(article.siteId)
+      if (!site || !article.runId) throw new Error('找不到图片关联的采集批次或站点')
+      const task = article.taskId ? this.repository.task(article.taskId) : undefined
+      const { thumb, photos } = article.fields
+      const gallery = typeof photos === 'string' ? photos.split(',') : photos ?? []
+      const isGalleryImage = image.url !== thumb && gallery.some(url => url.trim() === image.url)
+      const useWatermark = isGalleryImage && Boolean(site.watermarkDataUrl) && (task?.watermark ?? true)
+      const imageSite = useWatermark ? site : { ...site, watermarkDataUrl: undefined }
+      const extension = extname(image.relativePath)
+      const job = { ...image, relativePath: join(dirname(image.relativePath), randomUUID() + extension) }
+      const resource = await this.engine.downloadImage(job, imageSite, article.sourceUrl, AbortSignal.any([
+        stop, AbortSignal.timeout(this.repository.getSystemSettings().requestTimeoutSeconds * 1000),
+      ]))
+      await this.repository.saveResource({ ...resource, id: ResourceId(randomUUID()), runId: article.runId, siteId: article.siteId, createdAt: new Date().toISOString() })
+      result = { ...image, relativePath: resource.relativePath, status: 'done', error: undefined }
+    } catch (failure) {
+      if (stop.aborted) return
+      result = { ...image, status: 'failed', error: failure instanceof Error ? failure.message : String(failure) }
+    }
+    await this.repository.updateArticleImages(article.id, current => ({
+      ...current, images: current.images?.map(item => item.url === image.url ? result : item),
+    }))
+  }
+
+  getSystemSettings: SiteCrawlerHost['getSystemSettings'] = () => this.repository.getSystemSettings()
+  saveSystemSettings: SiteCrawlerHost['saveSystemSettings'] = async settings => {
+    const saved = await this.repository.saveSystemSettings(settings)
+    this.engine.setDetailConcurrency(saved.detailConcurrency || this.automaticConcurrency.detail)
+    this.resumeImages()
+    return saved
+  }
+
+  getOverview: SiteCrawlerHost['getOverview'] = timeZone => this.repository.getOverview(timeZone)
+
+  queryLocalData: SiteCrawlerHost['queryLocalData'] = async () => { throw new Error('本地查询未配置') }
 
   listSites = (): ReturnType<SiteCrawlerRepository['listSites']> => this.repository.listSites()
   saveSite: SiteCrawlerHost['saveSite'] = (site, expectedRevision) => this.repository.saveSite(site, expectedRevision)
@@ -52,14 +148,95 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   saveRuleRevision: SiteCrawlerHost['saveRuleRevision'] = revision => this.repository.saveRuleRevision(revision)
   deleteRule: SiteCrawlerHost['deleteRule'] = (id, expectedRevision) => this.repository.deleteRule(id, expectedRevision)
   listTasks = (): ReturnType<SiteCrawlerRepository['listTasks']> => this.repository.listTasks()
-  saveTask: SiteCrawlerHost['saveTask'] = (task, expectedRevision) => this.repository.saveTask(task, expectedRevision)
+  saveTask: SiteCrawlerHost['saveTask'] = (task, expectedRevision) => this.withDataOperation(() => this.repository.saveTask(task, expectedRevision))
   deleteTask: SiteCrawlerHost['deleteTask'] = id => this.repository.deleteTask(id)
   transitionTask: SiteCrawlerHost['transitionTask'] = (id, expectedRevision, next) => this.repository.transitionTask(id, expectedRevision, next)
   listResources = (): ReturnType<SiteCrawlerRepository['listResources']> => this.repository.listResources()
+  readResourceImage: SiteCrawlerHost['readResourceImage'] = async id => {
+    const resource = this.repository.resource(id)
+    if (resource?.kind !== 'image' || !isAbsolute(resource.storageRoot)) {
+      throw new RepositoryError('missing-record', '图片尚未保存到本地')
+    }
+    const root = await realpath(resource.storageRoot)
+    const storedPath = resolve(resource.storageRoot, resource.relativePath)
+    const target = resolve(await realpath(dirname(storedPath)), basename(storedPath))
+    const child = relative(root, target)
+    if (!child || child === '..' || child.startsWith('../') || child.startsWith('..\\') || isAbsolute(child)) {
+      throw new RepositoryError('invalid-transition', '图片路径不在资源目录内')
+    }
+    const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const stats = await file.stat()
+      const limit = 4 * 1024 * 1024
+      if (!stats.isFile() || stats.size > limit) throw new Error('本地图片过大或无法预览，请打开目录查看')
+      const buffer = Buffer.alloc(stats.size + 1)
+      const { bytesRead } = await file.read({ buffer })
+      if (bytesRead !== stats.size) throw new Error('本地文件已变化，请重新预览')
+      const bytes = buffer.subarray(0, bytesRead)
+      const type = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'png'
+        : bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? 'jpeg'
+        : /^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6)) ? 'gif'
+        : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'webp'
+        : null
+      if (!type) throw new Error('图片格式无法预览，请打开目录查看')
+      return `data:image/${type};base64,${bytes.toString('base64')}`
+    } finally {
+      await file.close()
+    }
+  }
+
+  openResourceDirectory: SiteCrawlerHost['openResourceDirectory'] = async id => {
+    const resource = this.repository.resource(id)
+    if (!resource || !isAbsolute(resource.storageRoot)) throw new RepositoryError('missing-record', '找不到资源存放目录')
+    const root = await realpath(resource.storageRoot)
+    const directory = await realpath(dirname(resolve(resource.storageRoot, resource.relativePath)))
+    const child = relative(root, directory)
+    if (child === '..' || child.startsWith('../') || child.startsWith('..\\') || isAbsolute(child)) {
+      throw new RepositoryError('invalid-transition', '资源路径不在配置的存放目录内')
+    }
+    await openNativePath(directory, AbortSignal.timeout(10_000))
+  }
+
+  deleteResource: SiteCrawlerHost['deleteResource'] = id => this.withDataOperation(() => {
+    const operation = this.resourceDeletion.then(async () => {
+      const resource = this.repository.resource(id)
+      if (!resource) return
+      const path = resolve(resource.storageRoot, resource.relativePath)
+      const shared = this.repository.listResources().some(other => other.id !== id &&
+        resolve(other.storageRoot, other.relativePath) === path)
+      if (!shared) await this.unlinkResource(resource.storageRoot, path)
+      await this.repository.deleteResources([id])
+    })
+    this.resourceDeletion = operation.catch(() => {
+      // The caller receives this failure; later deletions can still proceed.
+    })
+    return operation
+  })
+
+  private async unlinkResource(storageRoot: string, target: string): Promise<void> {
+    const inside = (root: string, path: string) => {
+      const child = relative(root, path)
+      return child !== '' && !child.startsWith('..') && !isAbsolute(child)
+    }
+    if (!isAbsolute(storageRoot) || !inside(storageRoot, target)) {
+      throw new RepositoryError('invalid-transition', '资源路径不在配置的存放目录内')
+    }
+    try {
+      const root = await realpath(storageRoot)
+      const directory = await realpath(dirname(target))
+      const file = resolve(directory, basename(target))
+      if (!inside(root, file)) throw new RepositoryError('invalid-transition', '资源路径不在配置的存放目录内')
+      await unlink(file)
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+    }
+  }
+
   listResourcesPage: SiteCrawlerHost['listResourcesPage'] = (page, pageSize, siteId, kind, keyword) => this.repository.listResourcesPage(page, pageSize, siteId, kind, keyword)
   listArticles = (): ReturnType<SiteCrawlerRepository['listArticles']> => this.repository.listArticles()
   listArticlesPage: SiteCrawlerHost['listArticlesPage'] = (page, pageSize, siteId, keyword) => this.repository.listArticlesPage(page, pageSize, siteId, keyword)
   listTaskArticlesPage: SiteCrawlerHost['listTaskArticlesPage'] = (taskId, page, pageSize) => this.repository.listTaskArticlesPage(taskId, page, pageSize)
+  listRunArticles: SiteCrawlerHost['listRunArticles'] = runId => this.repository.listRunArticles(runId)
   deleteArticles: SiteCrawlerHost['deleteArticles'] = ids => this.repository.deleteArticles(ids)
   deleteArticlesWithImages: SiteCrawlerHost['deleteArticlesWithImages'] = ids => this.removeArticles(ids)
   clearTaskArticles: SiteCrawlerHost['clearTaskArticles'] = async taskId => {
@@ -67,7 +244,32 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     await this.repository.clearTaskProgress(taskId)
     return result
   }
-  saveArticleRewrite: SiteCrawlerHost['saveArticleRewrite'] = (id, status, content, prompt) => this.repository.saveArticleRewrite(id, status, content, prompt)
+  rewriteArticle: SiteCrawlerHost['rewriteArticle'] = async (id, promptId, contentType) => {
+    this.rewriteController.signal.throwIfAborted()
+    if (this.activeRewrites.has(id)) throw new RepositoryError('invalid-transition', '此条数据正在仿写')
+    const completion = this.withDataOperation(async () => {
+      const [article] = this.repository.articles([id])
+      if (!article) throw new RepositoryError('missing-record', '采集数据已删除')
+      const storedType = article.fields.contentType
+      if ((storedType === 'software' || storedType === 'game') && storedType !== contentType) {
+        throw new RepositoryError('invalid-transition', '所选类型与采集数据的内容类型不一致')
+      }
+      const prompt = this.repository.readRewritePrompts().prompts.find(item => item.id === promptId && item.type === contentType)
+      if (!prompt) throw new RepositoryError('missing-record', '请选择与内容类型匹配的提示词')
+      const source = article.fields.content
+      const content = typeof source === 'string' ? source : source?.join('\n') ?? ''
+      if (!content.trim()) throw new RepositoryError('invalid-transition', '采集数据没有原始正文')
+      const generated = await this.generateArticleRewrite(prompt.content.replaceAll('{content}', () => content), this.rewriteController.signal)
+      this.rewriteController.signal.throwIfAborted()
+      return this.repository.saveArticleRewrite(id, 'done', generated, prompt.name)
+    })
+    this.activeRewrites.set(id, completion)
+    try {
+      return await completion
+    } finally {
+      this.activeRewrites.delete(id)
+    }
+  }
   listSyncTargets: SiteCrawlerHost['listSyncTargets'] = () => this.repository.listSyncTargets()
   saveSyncTarget: SiteCrawlerHost['saveSyncTarget'] = target => this.repository.saveSyncTarget(target)
   deleteSyncTarget: SiteCrawlerHost['deleteSyncTarget'] = id => this.repository.deleteSyncTarget(id)
@@ -77,7 +279,20 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   saveFieldMapping: SiteCrawlerHost['saveFieldMapping'] = mapping => this.repository.saveFieldMapping(mapping)
   deleteFieldMapping: SiteCrawlerHost['deleteFieldMapping'] = id => this.repository.deleteFieldMapping(id)
   listSyncRuns: SiteCrawlerHost['listSyncRuns'] = () => this.repository.listSyncRuns()
-  syncArticles: SiteCrawlerHost['syncArticles'] = targetId => this.mysqlSync.synchronize(targetId)
+  syncArticles: SiteCrawlerHost['syncArticles'] = targetId => this.withDataOperation(() => this.mysqlSync.synchronize(targetId))
+  listTaskRuns: SiteCrawlerHost['listTaskRuns'] = () => this.repository.listTaskRuns()
+  listMysqlCategories: SiteCrawlerHost['listMysqlCategories'] = targetId => this.mysqlSync.categories(targetId)
+  readRewritePrompts: SiteCrawlerHost['readRewritePrompts'] = () => this.repository.readRewritePrompts()
+  saveRewritePrompts: SiteCrawlerHost['saveRewritePrompts'] = settings => this.repository.saveRewritePrompts(settings)
+  listSyncTasks: SiteCrawlerHost['listSyncTasks'] = () => this.repository.listSyncTasks()
+  saveSyncTask: SiteCrawlerHost['saveSyncTask'] = task => this.withDataOperation(() => this.saveSynchronizationTask(task))
+  deleteSyncTask: SiteCrawlerHost['deleteSyncTask'] = id => {
+    if (this.activeSync.has(id)) throw new RepositoryError('invalid-transition', `Sync task ${id} is running`)
+    return this.repository.deleteSyncTask(id)
+  }
+  startSyncTask: SiteCrawlerHost['startSyncTask'] = id => this.withDataOperation(() => this.startSynchronizationTask(id))
+  getArticleSyncStatus: SiteCrawlerHost['getArticleSyncStatus'] = id => this.repository.getArticleSyncStatus(id)
+  listSyncLogsPage: SiteCrawlerHost['listSyncLogsPage'] = (taskId, page, pageSize) => this.repository.listSyncLogsPage(taskId, page, pageSize)
 
   testRule(request: RuleTestRequest): Promise<RuleTestResult> { return this.engine.testRule(request) }
   testListSource: SiteCrawlerHost['testListSource'] = request => this.engine.testListSource(request)
@@ -86,7 +301,32 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     return runPythonRule(this.subprocess, this.sandbox, request)
   }
 
-  async startTask(id: TaskId, expectedRevision: number): Promise<TaskRecord> {
+  clearCollectedData: SiteCrawlerHost['clearCollectedData'] = async () => {
+    if (this.clearingData || this.pendingDataOperations || this.active.size || this.activeSync.size || this.imageDownloads.size) {
+      throw new RepositoryError('invalid-transition', '请等待采集和同步任务结束后再清空数据')
+    }
+    this.clearingData = true
+    try {
+      await this.repository.clearCollectedData()
+    } finally {
+      this.clearingData = false
+    }
+  }
+
+  private async withDataOperation<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.clearingData) throw new RepositoryError('invalid-transition', '正在清空采集数据，请稍后重试')
+    this.pendingDataOperations += 1
+    try {
+      return await operation()
+    } finally {
+      this.pendingDataOperations -= 1
+    }
+  }
+
+  startTask: SiteCrawlerHost['startTask'] = (id, expectedRevision) =>
+    this.withDataOperation(() => this.startCollectionTask(id, expectedRevision))
+
+  private async startCollectionTask(id: TaskId, expectedRevision: number): Promise<TaskRecord> {
     if (this.active.has(id)) throw new RepositoryError('invalid-transition', `Task ${id} already has an active run`)
     const task = this.repository.task(id)
     if (!task) throw new RepositoryError('missing-record', `Task ${id} does not exist`)
@@ -107,7 +347,7 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     }
     await this.repository.saveTaskRun(run)
     const controller = new AbortController()
-    const active: ActiveRun = { runId: run.id, intent: 'run', completion: Promise.resolve() }
+    const active: ActiveRun = { runId: run.id, intent: 'run', completion: Promise.resolve(), controller }
     const completion = this.execute(running, run, site, combinedRule, controller.signal, active)
     this.active.set(id, { ...active, completion })
     return running
@@ -118,6 +358,7 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     if (!active) throw new RepositoryError('invalid-transition', `Task ${id} is not running`)
     const task = await this.repository.transitionTask(id, expectedRevision, 'pausing')
     active.intent = 'pause'
+    active.controller.abort('paused')
     await this.engine.pause(active.runId)
     return task
   }
@@ -129,17 +370,86 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     if (!active) return this.repository.transitionTask(id, expectedRevision, 'cancelled')
     const cancelling = await this.repository.transitionTask(id, expectedRevision, 'cancelling')
     active.intent = 'cancel'
+    active.controller.abort('cancelled')
     await this.engine.cancel(active.runId)
     return cancelling
   }
 
   /** Cancel and await every process-owned run during plugin disposal. */
   async close(): Promise<void> {
+    this.imageController.abort()
+    await Promise.allSettled(this.imageDownloads.values())
+    this.rewriteController.abort()
+    await Promise.allSettled(this.activeRewrites.values())
     await Promise.all([...this.active.values()].map(async active => {
       active.intent = 'cancel'
+      active.controller.abort('cancelled')
       await this.engine.cancel(active.runId)
       await active.completion
     }))
+    await Promise.allSettled(this.activeSync.values())
+  }
+
+  private async saveSynchronizationTask(task: SyncTaskRecord): Promise<SyncTaskRecord> {
+    if (!this.repository.syncTarget(task.targetId)) throw new RepositoryError('missing-record', `Sync target ${task.targetId} does not exist`)
+    const categories = await this.mysqlSync.categories(task.targetId)
+    const scope = task.scope
+    if (scope.mode === 'batch' && !this.repository.listTaskRuns().some(run => run.id === scope.runId)) {
+      throw new RepositoryError('missing-record', `Collection batch ${scope.runId} does not exist`)
+    }
+    if (scope.mode === 'fixed' && this.repository.articles(scope.articleIds).length !== scope.articleIds.length) {
+      throw new RepositoryError('missing-record', 'One or more selected articles no longer exist')
+    }
+    const articles = scope.mode === 'batch'
+      ? this.repository.listRunArticles(scope.runId)
+      : this.repository.articles(scope.articleIds)
+    const sourceCategories = new Set(articles.map(article => {
+      const value = article.fields.catType
+      return (typeof value === 'string' ? value : value?.[0] ?? '').trim() || '未分类'
+    }))
+    const categoryMappings = task.categoryMappings ?? []
+    const mappedSourceCategories = new Set(categoryMappings.map(mapping => mapping.sourceCategory))
+    if (categoryMappings.length !== sourceCategories.size || mappedSourceCategories.size !== sourceCategories.size || categoryMappings.some(mapping => !sourceCategories.has(mapping.sourceCategory))) {
+      throw new RepositoryError('invalid-transition', 'Every source category must have exactly one target category mapping')
+    }
+    const targetCategories = new Map(categories.map(category => [category.id, category]))
+    if (categoryMappings.some(mapping => !targetCategories.has(mapping.targetCategoryId))) {
+      throw new RepositoryError('missing-record', 'One or more mapped target categories no longer exist')
+    }
+    const normalizedMappings = categoryMappings.map(mapping => ({ ...mapping, targetCategoryName: targetCategories.get(mapping.targetCategoryId)!.name }))
+    const first = normalizedMappings[0]
+    if (!first) throw new RepositoryError('invalid-transition', 'The selected data contains no categories to map')
+    return this.repository.saveSyncTask({ ...task, categoryId: first.targetCategoryId, categoryName: first.targetCategoryName, categoryMappings: normalizedMappings, status: 'queued', total: 0, processed: 0, succeeded: 0, failed: 0, skipped: 0, detail: '', startedAt: null, finishedAt: null })
+  }
+
+  private async startSynchronizationTask(id: SyncTaskId): Promise<SyncTaskRecord> {
+    if (this.activeSync.has(id)) throw new RepositoryError('invalid-transition', `Sync task ${id} is already running`)
+    const task = this.repository.syncTask(id)
+    if (!task) throw new RepositoryError('missing-record', `Sync task ${id} does not exist`)
+    await this.repository.clearSyncLogs(id)
+    const now = new Date().toISOString()
+    const running = await this.repository.updateSyncTask(id, current => ({
+      ...current, status: 'running', total: 0, processed: 0, succeeded: 0, failed: 0, skipped: 0,
+      detail: '', startedAt: now, finishedAt: null, updatedAt: now,
+    }))
+    const completion = this.mysqlSync.executeTask(running).finally(() => this.activeSync.delete(id))
+    this.activeSync.set(id, completion)
+    void completion.catch(() => undefined)
+    return running
+  }
+
+  private async waitForTaskImages(id: TaskId, signal: AbortSignal): Promise<void> {
+    while (true) {
+      signal.throwIfAborted()
+      const images = this.repository.taskImageStatus(id)
+      if (images.pending === 0) {
+        if (images.failed > 0) {
+          throw new RepositoryError('invalid-transition', `${images.failed} 张图片处理失败，请重试图片`)
+        }
+        return
+      }
+      await delay(500, undefined, { signal })
+    }
   }
 
   private async execute(
@@ -152,17 +462,22 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   ): Promise<void> {
     try {
       await this.engine.run({
-        task, run, site, rule, signal,
+        task, run, site, rule, signal, ...this.repository.getSystemSettings(),
         shouldSkipArticle: sourceUrl => this.repository.hasArticle(site.id, sourceUrl),
         onProgress: (discovered, processed, skipped) => this.repository.updateTaskProgress(task.id, discovered, processed, skipped).then(() => undefined),
-        onArticle: async article => this.repository.saveArticle({
-          id: ArticleId(randomUUID()), taskId: task.id, runId: run.id, siteId: site.id, ...article,
-          rewriteStatus: 'raw', rewrittenContent: '', rewritePrompt: '', createdAt: new Date().toISOString(),
-        }),
+        onArticle: async article => {
+          await this.repository.saveArticle({
+            id: ArticleId(randomUUID()), taskId: task.id, runId: run.id, siteId: site.id, ...article,
+            fields: rule.detail.contentType ? { ...article.fields, contentType: rule.detail.contentType } : article.fields,
+            rewriteStatus: 'raw', rewrittenContent: '', rewritePrompt: '', createdAt: new Date().toISOString(),
+          })
+          this.resumeImages()
+        },
         onResource: async resource => this.repository.saveResource({
           id: ResourceId(randomUUID()), runId: run.id, siteId: site.id, ...resource, createdAt: new Date().toISOString(),
         }),
       })
+      await this.waitForTaskImages(task.id, signal)
       const latest = this.repository.task(task.id)
       const intent = this.active.get(task.id)?.intent ?? active.intent
       const finalStatus = intent === 'pause' ? 'paused' : intent === 'cancel' ? 'cancelled' : 'completed'
@@ -194,23 +509,17 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     const articles = this.repository.articles(ids)
     const resources = this.repository.resourcesForArticles(articles)
     const deletedArticles = await this.repository.deleteArticles(ids)
-    const deletedResourceIds: ResourceId[] = []
+    let deletedResources = 0
     let failedImages = 0
     for (const resource of resources) {
       try {
-        if (!resource.storageRoot || !isAbsolute(resource.storageRoot)) throw new Error('resource storage root is unavailable')
-        const target = resolve(resource.storageRoot, resource.relativePath)
-        const child = relative(resolve(resource.storageRoot), target)
-        if (child.startsWith('..') || isAbsolute(child)) throw new Error('resource path escapes its storage root')
-        await unlink(target).catch(error => {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        })
-        deletedResourceIds.push(resource.id)
-      } catch {
+        await this.deleteResource(resource.id)
+        deletedResources += 1
+      } catch (error) {
         failedImages += 1
+        console.error('采集图片删除失败', error)
       }
     }
-    const deletedResources = await this.repository.deleteResources(deletedResourceIds)
     return { deletedArticles, deletedResources, failedImages }
   }
 }

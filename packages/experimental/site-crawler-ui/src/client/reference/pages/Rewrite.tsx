@@ -1,32 +1,50 @@
 // @ts-nocheck — preserved verbatim from the user-supplied Figma export.
 import { useEffect, useState } from 'react'
-import { Sparkles, Eye, Loader2, Search, ExternalLink, Trash2, ChevronLeft, ChevronRight, ImageIcon, X, Check } from 'lucide-react'
-import { Card, CardHead, Badge, Button, Select, Drawer, Modal, Th, Td, Empty, Field, FilterBar, FilterField, Input, Pagination, cx } from '../ui.tsx'
+import type { ArticleSyncStatus } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { Sparkles, Eye, Loader2, Search, ExternalLink, Trash2, ChevronLeft, ChevronRight, ImageIcon, X } from 'lucide-react'
+import { DestructiveDialog, Card, Badge, Button, Select, Drawer, Modal, Th, Td, Empty, Field, Textarea, FilterBar, FilterField, Input, Pagination, cx } from '../ui.tsx'
+import { LocalResourceImage } from '../LocalResourceImage.tsx'
 import { useStore, FIXED_DETAIL_FIELD_META, type Article } from '../store.tsx'
 
 const labels = new Map(FIXED_DETAIL_FIELD_META)
 const columnWidth: Record<string, string> = {
   title: 'w-[320px]', seokeyword: 'w-[260px]', apptitle: 'w-[220px]', thumb: 'w-[88px]', keywords: 'w-[180px]',
   contenturl: 'w-[260px]', apkname: 'w-[180px]', apkpgname: 'w-[220px]', md5value: 'w-[260px]', product: 'w-[200px]',
-  version: 'w-[120px]', filesize: 'w-[100px]', byteType: 'w-[90px]', bah: 'w-[180px]', catType: 'w-[130px]', photos: 'w-[250px]', content: 'w-[320px]',
+  version: 'w-[120px]', filesize: 'w-[100px]', byteType: 'w-[90px]', bah: 'w-[180px]', catType: 'w-[130px]', photos: 'w-[250px]', content: 'crawler-content-preview',
 }
 const leadingKeys = ['thumb', 'apptitle', 'title', 'version', 'filesize', 'photos'] as const
 const orderedColumns = [
   ...leadingKeys.map(key => ({ key, label: key === 'apptitle' ? '软件名' : labels.get(key) ?? key })),
   { key: 'siteName', label: '站点名' },
-  ...FIXED_DETAIL_FIELD_META.filter(([key]) => !leadingKeys.includes(key as typeof leadingKeys[number])).map(([key, label]) => ({ key, label })),
+  ...FIXED_DETAIL_FIELD_META.filter(([key]) => key !== 'link' && !leadingKeys.includes(key as typeof leadingKeys[number])).map(([key, label]) => ({ key, label })),
   { key: 'collectedAt', label: '采集时间' },
 ]
 const field = (article: Article, key: string) => {
   const value = article.fields[key]
   return Array.isArray(value) ? value.join(', ') : value ?? ''
 }
-const images = (article: Article) => [...new Set([field(article, 'thumb'), ...field(article, 'photos').split(',')].map(value => value.trim()).filter(Boolean))]
 const galleryImages = (article: Article) => [...new Set(field(article, 'photos').split(',').map(value => value.trim()).filter(Boolean))]
-type ImagePreview = { readonly urls: readonly string[]; readonly index: number }
+const unsynced: ArticleSyncStatus = { status: 'unsynced', database: null }
+
+const promptTypes = [{ value: 'software', label: '软件' }, { value: 'game', label: '游戏' }] as const
+type ContentType = typeof promptTypes[number]['value']
+
+const articleType = (article: Article): ContentType | undefined => {
+  const value = article.fields.contentType
+  return value === 'software' || value === 'game' ? value : undefined
+}
+
+type ImagePreview = { readonly detailUrl: string; readonly urls: readonly string[]; readonly index: number }
 
 export default function Rewrite() {
-  const { sites, siteName, prompts, activePrompt, toastMsg, loadArticlesPage, saveArticleRewrite, deleteArticles } = useStore()
+  const { resources, sites, siteName, prompts, toastMsg, loadArticlesPage, loadArticleSyncStatus, rewriteArticle, deleteArticles } = useStore()
+  const imageIds = new Map<string, string>()
+  for (const resource of resources) {
+    if (resource.kind !== 'image') continue
+    const key = JSON.stringify([resource.detailUrl, resource.url])
+    if (!imageIds.has(key)) imageIds.set(key, resource.id)
+  }
+  const imageId = (detailUrl: string, url: string) => imageIds.get(JSON.stringify([detailUrl, url]))
   const [items, setItems] = useState<Article[]>([])
   const [site, setSite] = useState('')
   const [keyword, setKeyword] = useState('')
@@ -42,12 +60,28 @@ export default function Rewrite() {
   const [preview, setPreview] = useState<ImagePreview | null>(null)
   const [deleting, setDeleting] = useState<string[]>([])
   const [rewriteIds, setRewriteIds] = useState<string[]>([])
-  const [rewritePromptId, setRewritePromptId] = useState(activePrompt)
+  const [rewritePrompts, setRewritePrompts] = useState<Record<ContentType, string>>({ software: '', game: '' })
+  const [savingRewrite, setSavingRewrite] = useState(false)
+  const [rewriteError, setRewriteError] = useState('')
+  const [rewriteProgress, setRewriteProgress] = useState(0)
   const [loadingAll, setLoadingAll] = useState(false)
   const [rewriteCache, setRewriteCache] = useState<Record<string, Partial<Article>>>({})
   const [rewriteSource, setRewriteSource] = useState<Record<string, Article>>({})
   const [statusPool, setStatusPool] = useState<Article[]>([])
   const current = items.find(article => article.id === detailId)
+  const [syncDetails, setSyncDetails] = useState<{ articleId: string; outcome: ArticleSyncStatus } | null>(null)
+  const syncOutcome = syncDetails?.articleId === detailId ? syncDetails?.outcome : undefined
+  const thumbnail = current ? field(current, 'thumb') : ''
+  const gallery = current ? galleryImages(current) : []
+  useEffect(() => {
+    if (!detailId) return
+    let cancelled = false
+    setSyncDetails(null)
+    void loadArticleSyncStatus(detailId).then(result => {
+      if (!cancelled) setSyncDetails({ articleId: detailId, outcome: result.ok ? result.value : unsynced })
+    })
+    return () => { cancelled = true }
+  }, [detailId])
   const visibleItems = rewriteStatus === 'all' ? items : items.filter(article => article.status === rewriteStatus)
 
   const load = async () => {
@@ -76,44 +110,69 @@ export default function Rewrite() {
     return () => window.removeEventListener('keydown', handleKey)
   }, [preview?.urls])
 
+  const openRewrite = (targets: Article[]) => {
+    if (!targets.length) return
+    setRewriteSource(Object.fromEntries(targets.map(article => [article.id, article])))
+    setRewriteIds(targets.map(article => article.id))
+    setRewriteError('')
+    setRewritePrompts({ software: '', game: '' })
+  }
   const requestRewrite = (ids: string[]) => {
-    const available = [...items, ...statusPool]
-    setRewriteSource(Object.fromEntries(available.filter(article => ids.includes(article.id)).map(article => [article.id, article])))
-    setRewriteIds(ids)
-    setRewritePromptId(activePrompt)
+    const available = new Map([...statusPool, ...items].map(article => [article.id, article]))
+    openRewrite(ids.flatMap(id => {
+      const article = available.get(id)
+      return article ? [article] : []
+    }))
   }
   const requestRewriteAll = async () => {
     if (!total) return
-    if (rewriteStatus !== 'all') { requestRewrite(statusPool.map(article => article.id)); return }
+    if (rewriteStatus !== 'all') { openRewrite(statusPool); return }
     setLoadingAll(true)
     const result = await loadArticlesPage(1, total, site, query)
     setLoadingAll(false)
-    if (!result.ok) { toastMsg(`加载全部数据失败：${result.message}`); return }
-    const hydrated = result.items.map(article => ({ ...article, ...rewriteCache[article.id] }))
-    const targets = rewriteStatus === 'all' ? hydrated : hydrated.filter(article => article.status === rewriteStatus)
-    if (!targets.length) { toastMsg('当前筛选条件下没有可仿写的数据'); return }
-    setRewriteSource(Object.fromEntries(targets.map(article => [article.id, article])))
-    setRewriteIds(targets.map(article => article.id))
-    setRewritePromptId(activePrompt)
+    if (!result.ok) { toastMsg(`加载全部数据失败：${result.message}`, 'error'); return }
+    openRewrite(result.items.map(article => ({ ...article, ...rewriteCache[article.id] })))
   }
+  const targets = rewriteIds.map(id => rewriteSource[id])
+  const selectedTypes = promptTypes.filter(({ value }) => rewritePrompts[value] !== '')
+  const promptFor = (article: Article) => {
+    const type = articleType(article) ?? (selectedTypes.length === 1 ? selectedTypes[0]?.value : undefined)
+    return type ? prompts.find(prompt => prompt.type === type && prompt.id === rewritePrompts[type]) : undefined
+  }
+  const ambiguous = selectedTypes.length === 2 && targets.some(article => !articleType(article))
   const rewrite = async () => {
-    const selectedPrompt = prompts.find(item => item.id === rewritePromptId)
-    if (!selectedPrompt || !rewriteIds.length) return
-    const ids = rewriteIds
-    await Promise.all(ids.map(id => saveArticleRewrite(id, 'rewriting', '', selectedPrompt.name)))
-    setRewriteCache(value => ({ ...value, ...Object.fromEntries(ids.map(id => [id, { status: 'rewriting' }])) }))
-    setItems(value => value.map(article => ids.includes(article.id) ? { ...article, status: 'rewriting' } : article))
-    window.setTimeout(() => {
-      setItems(value => value.map(article => ids.includes(article.id) ? { ...article, status: 'done', rewritten: selectedPrompt.content.replaceAll('{content}', field(article, 'content')), promptVersion: selectedPrompt.name } : article))
-      setRewriteCache(value => ({ ...value, ...Object.fromEntries(ids.map(id => [id, { status: 'done', promptVersion: selectedPrompt.name }])) }))
-      void Promise.all(ids.map(id => {
-        const article = rewriteSource[id] ?? items.find(item => item.id === id)
-        return saveArticleRewrite(id, 'done', selectedPrompt.content.replaceAll('{content}', article ? field(article, 'content') : ''), selectedPrompt.name)
-      }))
-    }, 1200)
-    setSelected([])
-    setRewriteIds([])
-    toastMsg(`已提交 ${ids.length} 篇仿写 · ${selectedPrompt.name}`)
+    if (savingRewrite || !targets.length || !targets.every(promptFor)) return
+    setSavingRewrite(true)
+    setRewriteError('')
+    setRewriteProgress(0)
+    try {
+      const completed: Record<string, Partial<Article>> = {}
+      const failures: string[] = []
+      for (const [index, article] of targets.entries()) {
+        setRewriteProgress(index + 1)
+        const prompt = promptFor(article)
+        if (!prompt) continue
+        const result = await rewriteArticle(article.id, prompt.id, prompt.type)
+        if (result.ok) {
+          const { status, rewritten, promptVersion } = result.article
+          completed[article.id] = { status, rewritten, promptVersion }
+        } else {
+          failures.push(`${article.title}：${result.message}`)
+        }
+      }
+      setItems(value => value.map(article => ({ ...article, ...completed[article.id] })))
+      setStatusPool(value => value.map(article => ({ ...article, ...completed[article.id] })))
+      setRewriteCache(value => ({ ...value, ...completed }))
+      const count = Object.keys(completed).length
+      if (count) toastMsg(`已保存 ${count} 条仿写结果`)
+      setSelected(ids => ids.filter(id => !completed[id]))
+      setRewriteIds(ids => ids.filter(id => !completed[id]))
+      setRewriteError(failures.join('\n'))
+    } catch (error) {
+      setRewriteError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingRewrite(false)
+    }
   }
 
   const remove = async () => {
@@ -147,10 +206,15 @@ export default function Rewrite() {
             if (key === 'collectedAt') return <Td key={key}><span className="text-[12px] text-mute">{article.time}</span></Td>
             const value = key === 'apptitle' ? field(article, 'apptitle') || field(article, 'apkname') : field(article, key)
             if (key === 'apptitle') return <Td key={key}><div className="flex items-center gap-2"><div className="min-w-0 flex-1 truncate font-medium" title={value}>{value || '—'}</div><Badge tone={article.status === 'done' ? 'green' : article.status === 'rewriting' ? 'blue' : 'gray'} dot>{article.status === 'done' ? '已仿写' : article.status === 'rewriting' ? '仿写中' : '待仿写'}</Badge></div></Td>
-            if (key === 'thumb') return <Td key={key}>{value ? <button onClick={() => setPreview({ urls: images(article), index: 0 })} className="overflow-hidden rounded-lg border border-line bg-[#f5f6f7]"><img src={value} className="size-12 object-cover" /></button> : <span className="flex size-12 items-center justify-center rounded-lg border border-dashed border-line text-mute"><ImageIcon className="size-4" /></span>}</Td>
+            if (key === 'thumb') return <Td key={key}>{value ? <button onClick={() => setPreview({ detailUrl: article.sourceUrl, urls: [value], index: 0 })} className="overflow-hidden rounded-lg border border-line bg-[#f5f6f7]"><LocalResourceImage id={imageId(article.sourceUrl, value)} alt="缩略图" className="size-12 object-cover" /></button> : <span className="flex size-12 items-center justify-center rounded-lg border border-dashed border-line text-mute"><ImageIcon className="size-4" /></span>}</Td>
             if (key === 'photos') {
-              const gallery = galleryImages(article); const all = images(article); const offset = field(article, 'thumb') ? 1 : 0
-              return <Td key={key}><div className="flex items-center gap-1.5">{gallery.slice(0, 3).map((url, index) => <button key={url} onClick={() => setPreview({ urls: all, index: index + offset })} className="overflow-hidden rounded-md border border-line bg-[#f5f6f7]"><img src={url} className="size-12 object-cover" /></button>)}{gallery.length ? <span className="shrink-0 text-[12px] text-mute">共 {gallery.length} 张</span> : <span className="text-mute">—</span>}</div></Td>
+              const gallery = galleryImages(article)
+              return <Td key={key}><div className="flex items-center gap-1.5">{gallery.slice(0, 3).map((url, index) => <button key={url} onClick={() => setPreview({ detailUrl: article.sourceUrl, urls: gallery, index })} className="overflow-hidden rounded-md border border-line bg-[#f5f6f7]"><LocalResourceImage id={imageId(article.sourceUrl, url)} alt="介绍组图" className="size-12 object-cover" /></button>)}{gallery.length ? <span className="shrink-0 text-[12px] text-mute">共 {gallery.length} 张</span> : <span className="text-mute">—</span>}</div></Td>
+            }
+            if (key === 'content') {
+              const characters = Array.from(value.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim())
+              const preview = characters.slice(0, 24).join('') + (characters.length > 24 ? '…' : '')
+              return <Td key={key}><div className="crawler-content-preview truncate">{preview || '—'}</div></Td>
             }
             if (key === 'contenturl') return <Td key={key}><a href={value || article.sourceUrl} target="_blank" rel="noreferrer" className="flex items-center gap-1 truncate text-brand" title={value || article.sourceUrl}>{value || article.sourceUrl}<ExternalLink className="size-3 shrink-0" /></a></Td>
             return <Td key={key}><div className="truncate" title={value}>{value || '—'}</div></Td>
@@ -160,53 +224,100 @@ export default function Rewrite() {
       </div>
       {loading && <div className="flex h-40 items-center justify-center"><Loader2 className="size-5 animate-spin text-brand" /></div>}
       {!loading && !visibleItems.length && <Empty text="当前查询条件下暂无数据" />}
-      {!loading && total > 0 && <div className="border-t border-line px-4 py-3"><Pagination page={page} pageSize={pageSize} total={total} onPageChange={setPage} onPageSizeChange={size => { setPageSize(size); setPage(1) }} /></div>}
+      {total > 0 && <div className="border-t border-line px-4 py-3"><Pagination page={page} pageSize={pageSize} total={total} onPageChange={setPage} onPageSizeChange={size => { setPageSize(size); setPage(1) }} /></div>}
     </Card>
 
-    <Drawer open={!!current} onClose={() => setDetailId(null)} width={980} title={current?.title ?? ''} footer={current && <><Button variant="outline" onClick={() => setDeleting([current.id])}><Trash2 className="size-3.5" /> 删除</Button><Button variant="primary" onClick={() => requestRewrite([current.id])}><Sparkles className="size-3.5" /> 开始仿写</Button></>}>
-      {current && <div className="space-y-4">
-        <div><div className="mb-2 text-[12.5px] text-mute">缩略图与介绍组图 · 共 {images(current).length} 张</div><div className="flex flex-wrap gap-2">{images(current).map((url, index) => <button key={url} onClick={() => setPreview({ urls: images(current), index })} className="overflow-hidden rounded-lg border border-line bg-[#f5f6f7]"><img src={url} className="h-24 w-36 object-cover" /><span className="block py-1 text-[11px] text-mute">{index === 0 && field(current, 'thumb') ? '缩略图' : `组图 ${index - (field(current, 'thumb') ? 0 : -1)}`}</span></button>)}</div></div>
-        <Card className="overflow-hidden"><div className="grid grid-cols-2">{Object.entries(current.fields).map(([key, value]) => <div key={key} className={cx('min-w-0 border-b border-r border-line p-3', key === 'content' && 'col-span-2')}><div className="text-[11.5px] text-mute">{labels.get(key) ?? key}{key === 'content' ? '（TEXT）' : ''}</div><div className={cx('mt-1 break-all text-[13px] leading-relaxed', key === 'content' && 'max-h-80 overflow-auto whitespace-pre-wrap rounded-md bg-[#fafbfc] p-3 font-mono')}>{Array.isArray(value) ? value.join(', ') : value || '—'}</div></div>)}</div></Card>
-        <a href={current.sourceUrl} target="_blank" rel="noreferrer" className="flex items-center gap-1 text-[12.5px] text-brand">打开原始页面 <ExternalLink className="size-3" /></a>
-        <Card><div className="border-b border-line px-4 py-2.5 text-[12.5px] font-medium text-brand">仿写结果</div><div className="min-h-28 p-4 text-[13.5px] leading-[1.85] whitespace-pre-wrap">{current.rewritten || '尚未仿写'}</div></Card>
+    <Drawer open={!!current} onClose={() => setDetailId(null)} width={1100} fixedBody title={current?.title ?? ''} footer={current && <Button variant="primary" onClick={() => requestRewrite([current.id])}><Sparkles className="size-3.5" /> 开始仿写</Button>}>
+      {current && <div className="crawler-rewrite-detail">
+        <Card className="crawler-rewrite-summary scroll-thin">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
+            <h3 className="text-[14px] font-medium">基本信息</h3>
+            <div className="flex flex-wrap gap-2">
+              <Badge tone={current.status === 'done' ? 'green' : current.status === 'rewriting' ? 'blue' : 'gray'}>
+                {current.status === 'done' ? '已仿写' : current.status === 'rewriting' ? '仿写中' : '未仿写'}
+              </Badge>
+              {syncOutcome && <Badge tone={syncOutcome.status === 'succeeded' ? 'green' : syncOutcome.status === 'failed' ? 'red' : 'gray'}>
+                {syncOutcome.status === 'succeeded' ? '同步成功' : syncOutcome.status === 'failed' ? '同步失败' : '未同步'}
+              </Badge>}
+            </div>
+          </div>
+          <div className="space-y-3 px-4 py-3">
+            <dl className="crawler-rewrite-meta">
+              {[
+                ['采集站点', siteName(current.siteId)],
+                ['采集时间', current.time],
+                ['同步数据库', syncOutcome?.database],
+                ['内容类型', promptTypes.find(type => type.value === articleType(current))?.label],
+                ...Object.entries(current.fields)
+                  .filter(([key]) => !['content', 'thumb', 'photos', 'link', 'contenturl', 'sourceUrl', 'contentType'].includes(key))
+                  .flatMap(([key]) => key === 'catType'
+                    ? [[labels.get(key) ?? key, field(current, key)], ['原始地址', current.sourceUrl]]
+                    : [[labels.get(key) ?? key, field(current, key)]]),
+                ...(!Object.hasOwn(current.fields, 'catType') ? [['原始地址', current.sourceUrl]] : []),
+              ].map(([label, value], index) => <div key={index} className={label === '原始地址' ? 'crawler-rewrite-source' : 'min-w-0'}>
+                <dt className="text-[13px] font-medium text-ink">{label}</dt>
+                <dd className="truncate text-[13px]" title={value || undefined}>{label === '原始地址'
+                  ? <a href={current.sourceUrl} target="_blank" rel="noreferrer" className="text-brand hover:underline">{current.sourceUrl}</a>
+                  : value || '—'}</dd>
+              </div>)}
+            </dl>
+            {(thumbnail || gallery.length > 0) && <div className="crawler-rewrite-media">
+              {thumbnail && <div className="crawler-rewrite-media-thumbnail">
+                <span className="text-[13px] font-medium text-ink">缩略图</span>
+                <button type="button" onClick={() => setPreview({ detailUrl: current.sourceUrl, urls: [thumbnail], index: 0 })} className="overflow-hidden rounded-md border border-line">
+                  <LocalResourceImage id={imageId(current.sourceUrl, thumbnail)} alt="软件或游戏缩略图" className="crawler-rewrite-thumbnail" />
+                </button>
+              </div>}
+              {gallery.length > 0 && <div className="crawler-rewrite-media-gallery">
+                <span className="text-[13px] font-medium text-ink">介绍组图</span>
+                <div className="crawler-rewrite-gallery-strip scroll-thin">
+                  {gallery.map((url, index) => <button key={url} type="button" onClick={() => setPreview({ detailUrl: current.sourceUrl, urls: gallery, index })} className="shrink-0 overflow-hidden rounded-md border border-line">
+                    <LocalResourceImage id={imageId(current.sourceUrl, url)} alt={`介绍组图 ${index + 1}`} className="crawler-rewrite-gallery" />
+                  </button>)}
+                </div>
+              </div>}
+            </div>}
+          </div>
+        </Card>
+        <div className="crawler-rewrite-columns">
+          {[
+            ['原始内容', field(current, 'content'), '暂无原始内容'],
+            ['仿写内容', current.rewritten, current.status === 'rewriting' ? '正在仿写…' : '尚未仿写'],
+          ].map(([title, content, empty]) => <Card key={title} className="crawler-rewrite-column">
+            <h3 className="border-b border-line px-4 py-3 text-[14px] font-medium">{title}</h3>
+            <div className={cx('crawler-rewrite-copy scroll-thin', !content && 'text-mute')} tabIndex={0} aria-label={title}>{content || empty}</div>
+          </Card>)}
+        </div>
       </div>}
     </Drawer>
 
-    <Modal open={rewriteIds.length > 0} onClose={() => setRewriteIds([])} width={980} title={rewriteIds.length > 1 ? `批量仿写（${rewriteIds.length} 篇）` : '内容仿写'} footer={<><Button variant="outline" onClick={() => setRewriteIds([])}>取消</Button><Button variant="primary" disabled={!rewritePromptId} onClick={() => void rewrite()}><Sparkles className="size-3.5" /> 确定</Button></>}>
-      <div className="grid min-h-[460px] grid-cols-[300px_1fr] gap-4">
-        <Card className="self-start overflow-hidden">
-          <CardHead title="仿写提示词" desc="选择本次仿写使用的提示词" />
-          <div className="p-1.5">
-            {prompts.map(item => {
-              const selectedPrompt = item.id === rewritePromptId
-              return <button key={item.id} type="button" onClick={() => setRewritePromptId(item.id)} className={cx('w-full rounded-lg px-3 py-2.5 text-left', selectedPrompt ? 'bg-[#f0f3ff]' : 'hover:bg-[#f7f7f8]')}>
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{item.name}</span>
-                  {item.id === activePrompt && <Badge tone="blue">当前使用</Badge>}
-                  {selectedPrompt && <Check className="size-3.5 shrink-0 text-brand" />}
-                </div>
-                <div className="mt-0.5 truncate text-[11.5px] text-mute">{item.note || '暂无说明'}</div>
-              </button>
-            })}
-          </div>
-        </Card>
-        <Card className="self-start overflow-hidden">
-          <CardHead title={`提示词配置 · ${prompts.find(item => item.id === rewritePromptId)?.name ?? ''}`} desc="配置内容只读，切换左侧提示词可查看对应内容" />
-          <div className="space-y-4 p-5">
-            <Field label="模板名称"><Input value={prompts.find(item => item.id === rewritePromptId)?.name ?? ''} disabled /></Field>
-            <Field label="提示词内容" hint="确定后会用采集数据的 content 字段替换 {content}">
-              <textarea readOnly rows={14} value={prompts.find(item => item.id === rewritePromptId)?.content ?? ''} className="h-auto w-full resize-none rounded-lg border border-line bg-[#f6f7f9] px-3 py-2 font-mono text-[12.5px] leading-relaxed text-ink outline-none" />
+    <Modal open={rewriteIds.length > 0} onClose={() => { if (!savingRewrite) setRewriteIds([]) }} width={760}
+      title={rewriteIds.length > 1 ? `批量仿写（${rewriteIds.length} 篇）` : '内容仿写'}
+      footer={<><Button variant="outline" disabled={savingRewrite} onClick={() => setRewriteIds([])}>取消</Button><Button variant="primary" disabled={savingRewrite || !targets.every(promptFor)} onClick={() => void rewrite()}>{savingRewrite ? <><Loader2 className="size-3.5 animate-spin" /> 仿写中 {rewriteProgress}/{targets.length}</> : <><Sparkles className="size-3.5" /> 开始仿写</>}</Button></>}>
+      {rewriteError && <p role="alert" className="mb-4 max-h-32 overflow-y-auto whitespace-pre-wrap rounded-md border border-line px-3 py-2 text-[13px] text-[#c93a32]">{rewriteError}</p>}
+      {ambiguous && <p role="alert" className="mb-3 text-[13px] text-[#c93a32]">选中的数据里有未标类型的旧记录。请只选一种提示词，或分开仿写。</p>}
+      <div className="grid grid-cols-2 gap-4">
+        {promptTypes.map(({ value, label }) => {
+          const available = prompts.filter(prompt => prompt.type === value)
+          const selected = available.find(prompt => prompt.id === rewritePrompts[value])
+          return <div key={value} className="min-w-0 space-y-3">
+            <Field label={`${label}提示词`}>
+              <Select disabled={savingRewrite || !available.length} value={selected?.id ?? ''} placeholder={available.length ? '选择提示词' : '暂无可用提示词'}
+                options={available.length ? [{ value: '', label: '不选择' }, ...available.map(prompt => ({ value: prompt.id, label: prompt.name }))] : []}
+                onChange={id => setRewritePrompts(current => ({ ...current, [value]: id }))} />
             </Field>
-            <Field label="说明"><Input value={prompts.find(item => item.id === rewritePromptId)?.note || '暂无说明'} disabled /></Field>
+            <Field label={`${label}提示词内容`}>
+              <Textarea value={selected?.content ?? ''} rows={9} placeholder="选择提示词后显示内容" />
+            </Field>
           </div>
-        </Card>
+        })}
       </div>
     </Modal>
     {preview && <div className="fixed inset-0 z-50 flex flex-col bg-[#0f1115]/90" onClick={() => setPreview(null)}>
       <div className="flex items-center justify-between px-6 py-4 text-white" onClick={event => event.stopPropagation()}><span className="text-[13px]">图片预览</span><div className="flex items-center gap-4"><span className="text-[12.5px] text-white/70">{preview.index + 1} / {preview.urls.length}</span><button onClick={() => setPreview(null)} className="rounded-md p-1.5 hover:bg-white/10"><X className="size-4" /></button></div></div>
-      <div className="relative flex flex-1 items-center justify-center px-20 pb-6"><button onClick={event => { event.stopPropagation(); setPreview(value => value && ({ ...value, index: (value.index - 1 + value.urls.length) % value.urls.length })) }} className="absolute left-6 rounded-full bg-white/10 p-2.5 text-white hover:bg-white/20"><ChevronLeft className="size-5" /></button><img src={preview.urls[preview.index]} onClick={event => event.stopPropagation()} className="max-h-[calc(100vh-180px)] max-w-full rounded-lg object-contain" /><button onClick={event => { event.stopPropagation(); setPreview(value => value && ({ ...value, index: (value.index + 1) % value.urls.length })) }} className="absolute right-6 rounded-full bg-white/10 p-2.5 text-white hover:bg-white/20"><ChevronRight className="size-5" /></button></div>
-      <div className="flex justify-center gap-2 pb-5" style={{ overflowX: 'auto' }} onClick={event => event.stopPropagation()}>{preview.urls.map((url, index) => <button key={url} onClick={() => setPreview({ ...preview, index })} className={`size-12 shrink-0 overflow-hidden rounded-md border-2 ${index === preview.index ? 'border-white' : 'border-transparent opacity-50'}`}><img src={url} className="size-full object-cover" /></button>)}</div>
+      <div className="relative flex flex-1 items-center justify-center px-20 pb-6"><button onClick={event => { event.stopPropagation(); setPreview(value => value && ({ ...value, index: (value.index - 1 + value.urls.length) % value.urls.length })) }} className="absolute left-6 rounded-full bg-white/10 p-2.5 text-white hover:bg-white/20"><ChevronLeft className="size-5" /></button><div onClick={event => event.stopPropagation()}><LocalResourceImage id={imageId(preview.detailUrl, preview.urls[preview.index])} alt="图片预览" className="max-h-[calc(100vh-180px)] max-w-full rounded-lg object-contain" /></div><button onClick={event => { event.stopPropagation(); setPreview(value => value && ({ ...value, index: (value.index + 1) % value.urls.length })) }} className="absolute right-6 rounded-full bg-white/10 p-2.5 text-white hover:bg-white/20"><ChevronRight className="size-5" /></button></div>
+      <div className="flex justify-center gap-2 pb-5" style={{ overflowX: 'auto' }} onClick={event => event.stopPropagation()}>{preview.urls.map((url, index) => <button key={url} onClick={() => setPreview({ ...preview, index })} className={`size-12 shrink-0 overflow-hidden rounded-md border-2 ${index === preview.index ? 'border-white' : 'border-transparent opacity-50'}`}><LocalResourceImage id={imageId(preview.detailUrl, url)} alt="预览缩略图" className="size-full object-cover" /></button>)}</div>
     </div>}
-    <Modal open={deleting.length > 0} onClose={() => setDeleting([])} title="删除采集数据" width={420} footer={<><Button variant="outline" onClick={() => setDeleting([])}>取消</Button><Button variant="danger" onClick={() => void remove()}><Trash2 className="size-3.5" /> 确认删除</Button></>}><p className="text-[13.5px] leading-relaxed text-[#4b4f56]">确定删除选中的 {deleting.length} 条采集数据吗？对应的本地缩略图和介绍组图也会删除；图片删除失败不会影响内容记录删除。</p></Modal>
+    <DestructiveDialog open={deleting.length > 0} onClose={() => setDeleting([])} title="删除采集数据" onConfirm={remove}><p>确定删除选中的 {deleting.length} 条采集数据吗？对应的本地缩略图和介绍组图也会删除；图片删除失败不会影响内容记录删除。</p></DestructiveDialog>
   </div>
 }

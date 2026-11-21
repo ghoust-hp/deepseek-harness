@@ -5,6 +5,7 @@ import {
   type RuleRecord, type RuleRevisionRecord, type SiteRecord, type TaskRecord,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import type { SiteCrawlerRemoteClient, SiteCrawlerSnapshot } from './remote.ts'
+import { formatFileSize } from './format-file-size.ts'
 import css from './SiteCrawlerPage.module.css'
 
 type Tab = 'overview' | 'sites' | 'rules' | 'tasks' | 'articles' | 'resources'
@@ -16,7 +17,7 @@ export interface SiteCrawlerPageProps extends PropsLocale<'siteCrawler'> {
 
 const EMPTY: SiteCrawlerSnapshot = {
   sites: [], rules: [], ruleRevisions: [], tasks: [], resources: [], articles: [],
-  syncTargets: [], fieldMappings: [], syncRuns: [],
+  syncTargets: [], fieldMappings: [], syncRuns: [], taskRuns: [], syncTasks: [],
 }
 const DEFAULT_RULE = JSON.stringify({
   version: 1,
@@ -118,7 +119,7 @@ export function SiteCrawlerPage({ crawler, t }: SiteCrawlerPageProps) {
         </article>)}</CardList>
       </>}
       {tab === 'articles' && <CardList empty={t('emptyArticles')}>{snapshot.articles.map(article => <article className={css.card} key={article.id}><div><h2>{article.title}</h2><a href={article.sourceUrl} target="_blank" rel="noreferrer">{article.sourceUrl}</a></div></article>)}</CardList>}
-      {tab === 'resources' && <CardList empty={t('emptyResources')}>{snapshot.resources.map(resource => <article className={css.card} key={resource.id}><div><h2>{resource.relativePath}</h2><p>{resource.kind} · {resource.sizeBytes} B · {resource.sha256.slice(0, 12)}</p></div></article>)}</CardList>}
+      {tab === 'resources' && <CardList empty={t('emptyResources')}>{snapshot.resources.map(resource => <article className={css.card} key={resource.id}><div><h2>{resource.relativePath}</h2><p>{resource.kind} · {formatFileSize(resource.sizeBytes)} · {resource.sha256.slice(0, 12)}</p></div></article>)}</CardList>}
     </section>
   </main>
 }
