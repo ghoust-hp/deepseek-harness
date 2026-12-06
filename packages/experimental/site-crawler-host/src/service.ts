@@ -6,16 +6,24 @@ import { constants } from 'node:fs'
 import { open, realpath, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
+  articleCollectionReadiness,
   ArticleId,
+  canSynchronizeArticle,
   resolveCrawlerConcurrency,
   ResourceId,
   SyncTaskId,
   TaskRunId,
+  type AiRuleRequest,
+  type AiRuleResult,
+  type AiRuleSample,
+  type ArticlePage,
   type ArticleRecord,
   type CrawlerImageJob,
   type CrawlerEngine,
+  type EngineRunRequest,
   type PythonRuleRunRequest,
   type PythonRuleRunResult,
+  type ResourceRecord,
   type RuleTestRequest,
   type RuleTestResult,
   type SiteCrawlerHost,
@@ -23,14 +31,18 @@ import {
   type TaskRecord,
   type TaskRunRecord,
   type SyncTaskRecord,
+  type SiteCrawlerFtp,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { SandboxProvider } from '@deepseek-ai/dsh-sandbox'
 import { openNativePath } from '@deepseek-ai/dsh-native-command'
+import { validateRewriteHtml } from './rewrite.ts'
 import { RepositoryError } from './errors.ts'
-import { runPythonRule } from './python-rule-runner.ts'
+import { inferListSample, aiRulePrompt, exportAiPython, parseAiExtraction, verifyAiExtraction } from './ai-rule.ts'
+import { parsePythonDetail, parsePythonList, runPythonRule } from './python-rule-runner.ts'
 import { SiteCrawlerRepository } from './repository.ts'
 import { MysqlSyncService } from './mysql-sync.ts'
+import { localizeArticleImages } from './article-images.ts'
 
 interface ActiveRun {
   readonly runId: TaskRunId
@@ -39,16 +51,41 @@ interface ActiveRun {
   intent: 'run' | 'pause' | 'cancel'
 }
 
+interface TaskResultStats {
+  readonly collected: number
+  readonly failedContent: number
+  readonly imagesDone: number
+  readonly imagesFailed: number
+  readonly imagesPending: number
+}
+
+/** Select the final task status from content and image outcomes. */
+export function taskOutcomeFromStats(stats: TaskResultStats, filtered = 0): { status: 'completed' | 'partial' | 'failed'; detail: string } {
+  const failures = stats.failedContent + stats.imagesFailed + stats.imagesPending
+  if (failures === 0) {
+    return stats.collected > 0 || stats.imagesDone > 0 || filtered > 0
+      ? { status: 'completed', detail: '' }
+      : { status: 'failed', detail: '任务没有采集到任何数据' }
+  }
+  const detail = `${stats.failedContent} 条正文采集失败，${stats.imagesFailed} 张图片处理失败${stats.imagesPending ? `，${stats.imagesPending} 张图片未完成` : ''}`
+  return stats.collected > 0 || stats.imagesDone > 0
+    ? { status: 'partial', detail }
+    : { status: 'failed', detail }
+}
+
 /** Coordinates lifecycle commands while the repository remains the data owner. */
 export class SiteCrawlerService implements SiteCrawlerHost {
   private readonly active = new Map<TaskId, ActiveRun>()
+  private readonly starting = new Set<TaskId>()
   private resourceDeletion = Promise.resolve()
   private readonly imageController = new AbortController()
   private readonly imageDownloads = new Map<string, Promise<void>>()
   private readonly automaticConcurrency = resolveCrawlerConcurrency(availableParallelism())
   private clearingData = false
   private pendingDataOperations = 0
-  private readonly rewriteController = new AbortController()
+  private readonly generationController = new AbortController()
+  private readonly ruleSamples = new Map<string, readonly AiRuleSample[]>()
+  private readonly activeRuleBuilds = new Set<Promise<AiRuleResult>>()
   private readonly activeRewrites = new Map<ArticleId, Promise<unknown>>()
   private readonly activeSync = new Map<SyncTaskId, Promise<void>>()
   private readonly mysqlSync: MysqlSyncService
@@ -59,20 +96,27 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     private readonly subprocess: SubprocessRuntime,
     private readonly sandbox: SandboxProvider,
     private readonly generateArticleRewrite: (prompt: string, signal: AbortSignal) => Promise<string>,
+    private readonly generateRuleRecipe = generateArticleRewrite,
+    private readonly ruleBuildTimeoutSeconds = 60,
+    private readonly getFtp: () => SiteCrawlerFtp = () => { throw new Error('FTP 服务未配置') },
   ) {
-    this.mysqlSync = new MysqlSyncService(repository)
+    this.mysqlSync = new MysqlSyncService(repository, (destination, resource) => this.getFtp().uploadApk(destination, resource))
     this.engine.setDetailConcurrency(repository.getSystemSettings().detailConcurrency || this.automaticConcurrency.detail)
   }
 
   retryTaskImages: SiteCrawlerHost['retryTaskImages'] = id => this.withDataOperation(async () => {
+    await this.resetFailedImages(id)
+    this.resumeImages()
+  })
+
+  private async resetFailedImages(id: TaskId): Promise<void> {
     for (const article of this.repository.listArticles()) {
       if (article.taskId !== id || !article.images?.some(image => image.status === 'failed')) continue
       await this.repository.updateArticleImages(article.id, current => ({
         ...current, images: current.images?.map(image => image.status === 'failed' ? { ...image, status: 'pending', error: undefined } : image),
       }))
     }
-    this.resumeImages()
-  })
+  }
 
   /** Resume persisted downloads on startup and after committing new articles. */
   resumeImages(): void {
@@ -87,7 +131,7 @@ export class SiteCrawlerService implements SiteCrawlerHost {
           this.imageDownloads.delete(jobKey)
           this.resumeImages()
         },
-        error => {
+        (error) => {
           this.imageDownloads.delete(jobKey)
           console.error('采集图片队列停止', error)
         },
@@ -104,10 +148,8 @@ export class SiteCrawlerService implements SiteCrawlerHost {
       const site = this.repository.site(article.siteId)
       if (!site || !article.runId) throw new Error('找不到图片关联的采集批次或站点')
       const task = article.taskId ? this.repository.task(article.taskId) : undefined
-      const { thumb, photos } = article.fields
-      const gallery = typeof photos === 'string' ? photos.split(',') : photos ?? []
-      const isGalleryImage = image.url !== thumb && gallery.some(url => url.trim() === image.url)
-      const useWatermark = isGalleryImage && Boolean(site.watermarkDataUrl) && (task?.watermark ?? true)
+      const thumbnail = typeof article.fields.thumb === 'string' ? article.fields.thumb.trim() : ''
+      const useWatermark = image.url !== thumbnail && Boolean(site.watermarkDataUrl) && (task?.watermark ?? true)
       const imageSite = useWatermark ? site : { ...site, watermarkDataUrl: undefined }
       const extension = extname(image.relativePath)
       const job = { ...image, relativePath: join(dirname(image.relativePath), randomUUID() + extension) }
@@ -120,13 +162,16 @@ export class SiteCrawlerService implements SiteCrawlerHost {
       if (stop.aborted) return
       result = { ...image, status: 'failed', error: failure instanceof Error ? failure.message : String(failure) }
     }
-    await this.repository.updateArticleImages(article.id, current => ({
-      ...current, images: current.images?.map(item => item.url === image.url ? result : item),
-    }))
+    await this.repository.updateArticleImages(article.id, (current) => {
+      const updated = { ...current, images: current.images?.map(item => item.url === image.url ? result : item) }
+      return updated.images?.some(item => item.status === 'pending')
+        ? updated
+        : localizeArticleImages(updated, this.repository.resourcesForArticles([updated]))
+    })
   }
 
   getSystemSettings: SiteCrawlerHost['getSystemSettings'] = () => this.repository.getSystemSettings()
-  saveSystemSettings: SiteCrawlerHost['saveSystemSettings'] = async settings => {
+  saveSystemSettings: SiteCrawlerHost['saveSystemSettings'] = async (settings) => {
     const saved = await this.repository.saveSystemSettings(settings)
     this.engine.setDetailConcurrency(saved.detailConcurrency || this.automaticConcurrency.detail)
     this.resumeImages()
@@ -141,18 +186,20 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   saveSite: SiteCrawlerHost['saveSite'] = (site, expectedRevision) => this.repository.saveSite(site, expectedRevision)
   deleteSite: SiteCrawlerHost['deleteSite'] = (id, expectedRevision) => this.repository.deleteSite(id, expectedRevision)
   listRules = (): ReturnType<SiteCrawlerRepository['listRules']> => this.repository.listRules()
+  listManagementPage: SiteCrawlerHost['listManagementPage'] = (kind, page, pageSize, siteId, keyword, status) => this.repository.listManagementPage(kind, page, pageSize, siteId, keyword, status)
   listRulesPage: SiteCrawlerHost['listRulesPage'] = (page, pageSize, siteId) => this.repository.listRulesPage(page, pageSize, siteId)
   saveRule: SiteCrawlerHost['saveRule'] = (rule, expectedRevision) => this.repository.saveRule(rule, expectedRevision)
   saveRuleConfiguration: SiteCrawlerHost['saveRuleConfiguration'] = (rule, configuration) => this.repository.saveRuleConfiguration(rule, configuration)
   listRuleRevisions = (): ReturnType<SiteCrawlerRepository['listRuleRevisions']> => this.repository.listRuleRevisions()
   saveRuleRevision: SiteCrawlerHost['saveRuleRevision'] = revision => this.repository.saveRuleRevision(revision)
   deleteRule: SiteCrawlerHost['deleteRule'] = (id, expectedRevision) => this.repository.deleteRule(id, expectedRevision)
+  taskArticleStats: SiteCrawlerHost['taskArticleStats'] = id => this.repository.taskArticleStats(id)
   listTasks = (): ReturnType<SiteCrawlerRepository['listTasks']> => this.repository.listTasks()
   saveTask: SiteCrawlerHost['saveTask'] = (task, expectedRevision) => this.withDataOperation(() => this.repository.saveTask(task, expectedRevision))
   deleteTask: SiteCrawlerHost['deleteTask'] = id => this.repository.deleteTask(id)
   transitionTask: SiteCrawlerHost['transitionTask'] = (id, expectedRevision, next) => this.repository.transitionTask(id, expectedRevision, next)
   listResources = (): ReturnType<SiteCrawlerRepository['listResources']> => this.repository.listResources()
-  readResourceImage: SiteCrawlerHost['readResourceImage'] = async id => {
+  readResourceImage: SiteCrawlerHost['readResourceImage'] = async (id) => {
     const resource = this.repository.resource(id)
     if (resource?.kind !== 'image' || !isAbsolute(resource.storageRoot)) {
       throw new RepositoryError('missing-record', '图片尚未保存到本地')
@@ -175,9 +222,9 @@ export class SiteCrawlerService implements SiteCrawlerHost {
       const bytes = buffer.subarray(0, bytesRead)
       const type = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'png'
         : bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? 'jpeg'
-        : /^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6)) ? 'gif'
-        : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'webp'
-        : null
+          : /^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6)) ? 'gif'
+            : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'webp'
+              : null
       if (!type) throw new Error('图片格式无法预览，请打开目录查看')
       return `data:image/${type};base64,${bytes.toString('base64')}`
     } finally {
@@ -185,7 +232,7 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     }
   }
 
-  openResourceDirectory: SiteCrawlerHost['openResourceDirectory'] = async id => {
+  openResourceDirectory: SiteCrawlerHost['openResourceDirectory'] = async (id) => {
     const resource = this.repository.resource(id)
     if (!resource || !isAbsolute(resource.storageRoot)) throw new RepositoryError('missing-record', '找不到资源存放目录')
     const root = await realpath(resource.storageRoot)
@@ -234,34 +281,64 @@ export class SiteCrawlerService implements SiteCrawlerHost {
 
   listResourcesPage: SiteCrawlerHost['listResourcesPage'] = (page, pageSize, siteId, kind, keyword) => this.repository.listResourcesPage(page, pageSize, siteId, kind, keyword)
   listArticles = (): ReturnType<SiteCrawlerRepository['listArticles']> => this.repository.listArticles()
-  listArticlesPage: SiteCrawlerHost['listArticlesPage'] = (page, pageSize, siteId, keyword) => this.repository.listArticlesPage(page, pageSize, siteId, keyword)
-  listTaskArticlesPage: SiteCrawlerHost['listTaskArticlesPage'] = (taskId, page, pageSize) => this.repository.listTaskArticlesPage(taskId, page, pageSize)
+  listArticlesPage: SiteCrawlerHost['listArticlesPage'] = (page, pageSize, siteId, keyword, contentStatus, rewriteStatus) => this.localizePage(this.repository.listArticlesPage(page, pageSize, siteId, keyword, contentStatus, rewriteStatus))
+  listTaskArticlesPage: SiteCrawlerHost['listTaskArticlesPage'] = (taskId, page, pageSize, query) => this.localizePage(this.repository.listTaskArticlesPage(taskId, page, pageSize, query))
+  private localizePage(page: ArticlePage): ArticlePage {
+    if (!page.items.length) return page
+    const resources = this.repository.allResourcesForArticles(page.items)
+    const byPage = new Map<string, ResourceRecord[]>()
+    for (const resource of resources) {
+      const key = JSON.stringify([resource.siteId, resource.detailUrl])
+      const group = byPage.get(key)
+      if (group) group.push(resource)
+      else byPage.set(key, [resource])
+    }
+    return { ...page, resources, items: page.items.map(article =>
+      localizeArticleImages(article, byPage.get(JSON.stringify([article.siteId, article.sourceUrl])) ?? [])) }
+  }
   listRunArticles: SiteCrawlerHost['listRunArticles'] = runId => this.repository.listRunArticles(runId)
   deleteArticles: SiteCrawlerHost['deleteArticles'] = ids => this.repository.deleteArticles(ids)
   deleteArticlesWithImages: SiteCrawlerHost['deleteArticlesWithImages'] = ids => this.removeArticles(ids)
-  clearTaskArticles: SiteCrawlerHost['clearTaskArticles'] = async taskId => {
-    const result = await this.removeArticles(this.repository.listTaskArticlesPage(taskId, 1, Number.MAX_SAFE_INTEGER).items.map(article => article.id))
+  clearTaskArticles: SiteCrawlerHost['clearTaskArticles'] = async (taskId, deleteFiles) => {
+    const result = await this.removeArticles(
+      this.repository.listTaskArticlesPage(taskId, 1, Number.MAX_SAFE_INTEGER).items.map(article => article.id),
+      deleteFiles,
+      this.repository.resourcesForTask(taskId),
+    )
     await this.repository.clearTaskProgress(taskId)
     return result
   }
   rewriteArticle: SiteCrawlerHost['rewriteArticle'] = async (id, promptId, contentType) => {
-    this.rewriteController.signal.throwIfAborted()
+    this.generationController.signal.throwIfAborted()
     if (this.activeRewrites.has(id)) throw new RepositoryError('invalid-transition', '此条数据正在仿写')
     const completion = this.withDataOperation(async () => {
       const [article] = this.repository.articles([id])
       if (!article) throw new RepositoryError('missing-record', '采集数据已删除')
+      const readiness = articleCollectionReadiness(article)
+      if (readiness !== 'ready') {
+        const messages = {
+          filtered: '该条目已过滤',
+          'content-failed': '正文采集失败，请先重试采集',
+          'missing-content': '采集数据没有原始正文',
+          'images-failed': '图片下载失败，请先重试采集',
+          'images-pending': '图片还在下载，请等待完成',
+        }
+        throw new RepositoryError('invalid-transition', messages[readiness])
+      }
       const storedType = article.fields.contentType
       if ((storedType === 'software' || storedType === 'game') && storedType !== contentType) {
         throw new RepositoryError('invalid-transition', '所选类型与采集数据的内容类型不一致')
       }
       const prompt = this.repository.readRewritePrompts().prompts.find(item => item.id === promptId && item.type === contentType)
       if (!prompt) throw new RepositoryError('missing-record', '请选择与内容类型匹配的提示词')
-      const source = article.fields.content
+      const resources = this.repository.resourcesForArticles([article])
+      const source = localizeArticleImages(article, resources).fields.content
       const content = typeof source === 'string' ? source : source?.join('\n') ?? ''
-      if (!content.trim()) throw new RepositoryError('invalid-transition', '采集数据没有原始正文')
-      const generated = await this.generateArticleRewrite(prompt.content.replaceAll('{content}', () => content), this.rewriteController.signal)
-      this.rewriteController.signal.throwIfAborted()
-      return this.repository.saveArticleRewrite(id, 'done', generated, prompt.name)
+      const generated = await this.generateArticleRewrite(prompt.content.replaceAll('{content}', () => content), this.generationController.signal)
+      this.generationController.signal.throwIfAborted()
+      const localized = localizeArticleImages({ ...article, rewrittenContent: validateRewriteHtml(generated) }, resources)
+      const saved = await this.repository.saveArticleRewrite(id, 'done', localized.rewrittenContent, prompt.name)
+      return localizeArticleImages(saved, resources)
     })
     this.activeRewrites.set(id, completion)
     try {
@@ -286,7 +363,7 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   saveRewritePrompts: SiteCrawlerHost['saveRewritePrompts'] = settings => this.repository.saveRewritePrompts(settings)
   listSyncTasks: SiteCrawlerHost['listSyncTasks'] = () => this.repository.listSyncTasks()
   saveSyncTask: SiteCrawlerHost['saveSyncTask'] = task => this.withDataOperation(() => this.saveSynchronizationTask(task))
-  deleteSyncTask: SiteCrawlerHost['deleteSyncTask'] = id => {
+  deleteSyncTask: SiteCrawlerHost['deleteSyncTask'] = (id) => {
     if (this.activeSync.has(id)) throw new RepositoryError('invalid-transition', `Sync task ${id} is running`)
     return this.repository.deleteSyncTask(id)
   }
@@ -297,8 +374,166 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   testRule(request: RuleTestRequest): Promise<RuleTestResult> { return this.engine.testRule(request) }
   testListSource: SiteCrawlerHost['testListSource'] = request => this.engine.testListSource(request)
   testDetailSource: SiteCrawlerHost['testDetailSource'] = request => this.engine.testDetailSource(request)
-  runPythonRule(request: PythonRuleRunRequest): Promise<PythonRuleRunResult> {
-    return runPythonRule(this.subprocess, this.sandbox, request)
+  /** @param request - generation or validation inputs. @returns a verified draft; failures leave saved rules untouched. */
+  async buildAiRule(request: AiRuleRequest): Promise<AiRuleResult> {
+    this.generationController.signal.throwIfAborted()
+    const deadline = AbortSignal.timeout(this.ruleBuildTimeoutSeconds * 1000)
+    const signal = AbortSignal.any([this.generationController.signal, deadline])
+    const progress: { stage: 'sample' | 'model' } = { stage: 'sample' }
+    const pending = this.prepareAiRule(request, signal, value => { progress.stage = value })
+    this.activeRuleBuilds.add(pending)
+    try {
+      return await pending
+    } catch (error) {
+      if (deadline.aborted) throw new Error(progress.stage === 'model' ? 'AI 生成规则超时，请稍后重试' : '抓取页面样本超时，请检查页面地址和分页配置', { cause: error })
+      throw error
+    } finally {
+      this.activeRuleBuilds.delete(pending)
+    }
+  }
+
+  private async prepareAiRule(request: AiRuleRequest, signal: AbortSignal, setStage: (stage: 'sample' | 'model') => void): Promise<AiRuleResult> {
+    const site = this.repository.site(request.siteId)
+    if (!site) throw new Error('采集站点不存在')
+    const sample = this.engine.sampleAiRule?.bind(this.engine)
+    const extract = this.engine.extractAiRule?.bind(this.engine)
+    if (!sample || !extract) throw new Error('当前采集引擎未提供 AI 规则测试')
+    const draft = request.draft
+    const settings = this.repository.getSystemSettings()
+    if (request.action === 'test') {
+      if (!request.extraction) throw new Error('请先生成 AI 规则')
+      const extraction = parseAiExtraction(JSON.stringify(request.extraction), draft.kind)
+      const samples = await sample(site, draft, settings, signal)
+      const preview = verifyAiExtraction(samples, extraction, extract)
+      this.rememberRuleSamples(site.id, draft, samples)
+      return { extraction, code: exportAiPython(extraction, draft, site.baseUrl), preview }
+    }
+    let extraction = request.extraction
+    let failure: string | undefined
+    const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 2000)
+    let samples: Awaited<ReturnType<typeof sample>>
+    let sampledSelector: string | undefined
+    try {
+      samples = await sample(site, draft, settings, signal)
+      if (draft.kind === 'click') sampledSelector = draft.nextPageSelector
+    } catch (error) {
+      if (draft.kind !== 'click') throw error
+      signal.throwIfAborted()
+      samples = await sample(site, draft, settings, signal, true)
+      failure = `点击分页失败：${errorMessage(error)}。请根据第一页的样本修正下一页按钮选择器`
+    }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      signal.throwIfAborted()
+      setStage('model')
+      try {
+        if ('firstPageUrl' in draft && draft.firstPageUrl && samples[0] && samples[1]) {
+          const { firstPageUrl, ...pagination } = draft
+          const previous = extraction && extraction.kind !== 'detail' ? extraction : undefined
+          const main = previous && { ...previous, firstPage: undefined }
+          const first = previous?.firstPage && { kind: 'list' as const, ...previous.firstPage }
+          const homepage = { kind: 'address' as const, url: firstPageUrl }
+          const generateList = async (part: AiRuleRequest, page: typeof samples[number], prior: typeof extraction) => {
+            if (request.action === 'generate' && attempt === 0) {
+              const candidate = inferListSample(page, part.draft.kind === 'api' ? 'json' : 'html')
+              if (candidate) {
+                try {
+                  extract(candidate, page)
+                  return candidate
+                } catch (error) {
+                  failure = errorMessage(error)
+                }
+              }
+            }
+            const response = await this.generateRuleRecipe(aiRulePrompt(part, [page], prior, failure), signal)
+            return parseAiExtraction(response, part.draft.kind)
+          }
+          const [html, later] = await Promise.all([
+            generateList({ ...request, draft: homepage, extraction: first }, samples[0], first),
+            generateList({ ...request, draft: pagination, extraction: main }, samples[1], main),
+          ])
+          signal.throwIfAborted()
+          if (html.kind !== 'list' || later.kind === 'detail') throw new Error('分页需要列表提取规则')
+          extraction = { ...later, firstPage: { items: html.items, title: html.title, url: html.url } }
+        } else {
+          const response = await this.generateRuleRecipe(aiRulePrompt(request, samples, extraction, failure), signal)
+          signal.throwIfAborted()
+          extraction = parseAiExtraction(response, draft.kind)
+        }
+        let nextPageSelector: string | undefined
+        if (draft.kind === 'click' && extraction.kind === 'list') {
+          nextPageSelector = sampledSelector ?? extraction.nextPageSelector ?? draft.nextPageSelector
+          if (nextPageSelector !== sampledSelector) {
+            setStage('sample')
+            samples = await sample(site, { ...draft, nextPageSelector }, settings, signal)
+            sampledSelector = nextPageSelector
+          }
+          extraction = { ...extraction, nextPageSelector }
+        }
+        const verifiedDraft = draft.kind === 'click' && nextPageSelector ? { ...draft, nextPageSelector } : draft
+        const preview = verifyAiExtraction(samples, extraction, extract)
+        this.rememberRuleSamples(site.id, verifiedDraft, samples)
+        return {
+          extraction,
+          code: exportAiPython(extraction, verifiedDraft, site.baseUrl),
+          preview,
+          ...(nextPageSelector ? { nextPageSelector } : {}),
+        }
+      } catch (error) {
+        signal.throwIfAborted()
+        failure = errorMessage(error)
+      }
+    }
+    throw new Error(`两次尝试均未通过验证：${failure}`)
+  }
+
+  private rememberRuleSamples(siteId: string, draft: AiRuleRequest['draft'], samples: readonly AiRuleSample[]): void {
+    const key = JSON.stringify([siteId, draft])
+    this.ruleSamples.delete(key)
+    this.ruleSamples.set(key, samples)
+    if (this.ruleSamples.size > 4) {
+      const oldest = this.ruleSamples.keys().next().value
+      if (oldest !== undefined) this.ruleSamples.delete(oldest)
+    }
+  }
+
+  async runPythonRule(request: PythonRuleRunRequest): Promise<PythonRuleRunResult> {
+    if (!request.sampleRule) return runPythonRule(this.subprocess, this.sandbox, request)
+    const { siteId, draft } = request.sampleRule
+    const site = this.repository.site(siteId)
+    if (!site) throw new Error('采集站点不存在')
+    const signal = AbortSignal.any([this.generationController.signal, AbortSignal.timeout(request.timeoutMs)])
+    const samples = this.ruleSamples.get(JSON.stringify([siteId, draft]))
+      ?? await this.engine.sampleAiRule?.(site, draft, this.repository.getSystemSettings(), signal)
+    if (!samples?.length) throw new Error('当前采集引擎无法提供 Python 测试样本')
+    const runs = await Promise.all(samples.map(sample => runPythonRule(this.subprocess, this.sandbox, request, sample)))
+    const failed = runs.find(run => run.exitCode !== 0 || run.signal || run.timedOut || run.stdoutTruncated)
+    const result = failed ?? runs[0]!
+    const combined = {
+      ...result,
+      stdout: runs.map((run, index) => samples.length > 1 ? `[第 ${index + 1} 页]\n${run.stdout}` : run.stdout).join('\n'),
+      stderr: runs.map(run => run.stderr).filter(Boolean).join('\n'),
+      durationMs: Math.max(...runs.map(run => run.durationMs)),
+    }
+    if (failed) {
+      return combined.stderr.includes("No module named 'bs4'")
+        ? { ...combined, validationError: '当前 Python 缺少 HTML 解析依赖 beautifulsoup4' }
+        : combined
+    }
+    try {
+      if (draft.kind === 'detail') {
+        parsePythonDetail(runs[0]!.stdout)
+      } else {
+        const first = parsePythonList(runs[0]!.stdout)
+        const second = parsePythonList(runs[1]!.stdout)
+        const firstUrls = new Set(first.map(row => row.url))
+        if (!second.some(row => !firstUrls.has(row.url))) {
+          return { ...combined, validationError: 'Python 输出的第二页没有新增详情链接' }
+        }
+      }
+      return combined
+    } catch {
+      return { ...combined, validationError: draft.kind === 'detail' ? 'Python 输出缺少标题或正文' : 'Python 输出须包含两页有效的标题和详情链接' }
+    }
   }
 
   clearCollectedData: SiteCrawlerHost['clearCollectedData'] = async () => {
@@ -327,30 +562,53 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     this.withDataOperation(() => this.startCollectionTask(id, expectedRevision))
 
   private async startCollectionTask(id: TaskId, expectedRevision: number): Promise<TaskRecord> {
-    if (this.active.has(id)) throw new RepositoryError('invalid-transition', `Task ${id} already has an active run`)
-    const task = this.repository.task(id)
-    if (!task) throw new RepositoryError('missing-record', `Task ${id} does not exist`)
-    const site = this.repository.site(task.siteId)
-    const listHeader = this.repository.listRules().find(rule => rule.id === task.listRuleId)
-    const detailHeader = this.repository.listRules().find(rule => rule.id === task.detailRuleId)
-    const listRevision = listHeader?.activeRevisionId ? this.repository.ruleRevision(listHeader.activeRevisionId) : undefined
-    const detailRevision = detailHeader?.activeRevisionId ? this.repository.ruleRevision(detailHeader.activeRevisionId) : undefined
-    if (!site || !listRevision || !detailRevision) throw new RepositoryError('missing-record', `Task ${id} refers to unavailable configuration`)
-    const combinedRule = { ...listRevision.rule, detail: detailRevision.rule.detail }
-    const queued = task.status === 'queued'
-      ? task
-      : await this.repository.transitionTask(id, expectedRevision, 'queued')
-    const running = await this.repository.transitionTask(id, queued.revision, 'running')
-    const run: TaskRunRecord = {
-      id: TaskRunId(randomUUID()), taskId: id, attempt: this.repository.nextTaskRunAttempt(id), status: 'running',
-      startedAt: new Date().toISOString(), finishedAt: null, failure: null,
+    if (this.active.has(id) || this.starting.has(id)) {
+      throw new RepositoryError('invalid-transition', `Task ${id} already has an active run`)
     }
-    await this.repository.saveTaskRun(run)
-    const controller = new AbortController()
-    const active: ActiveRun = { runId: run.id, intent: 'run', completion: Promise.resolve(), controller }
-    const completion = this.execute(running, run, site, combinedRule, controller.signal, active)
-    this.active.set(id, { ...active, completion })
-    return running
+    this.starting.add(id)
+    try {
+      const task = this.repository.task(id)
+      if (!task) throw new RepositoryError('missing-record', `Task ${id} does not exist`)
+      if (task.revision !== expectedRevision) {
+        throw new RepositoryError('revision-conflict', `Task ${id} changed before this operation`)
+      }
+      const site = this.repository.site(task.siteId)
+      const listHeader = this.repository.listRules().find(rule => rule.id === task.listRuleId)
+      const detailHeader = this.repository.listRules().find(rule => rule.id === task.detailRuleId)
+      const listRevision = listHeader?.activeRevisionId ? this.repository.ruleRevision(listHeader.activeRevisionId) : undefined
+      const detailRevision = detailHeader?.activeRevisionId ? this.repository.ruleRevision(detailHeader.activeRevisionId) : undefined
+      if (!site || !listRevision || !detailRevision) throw new RepositoryError('missing-record', `Task ${id} refers to unavailable configuration`)
+      const listPython = listRevision.rule.pythonExtraction ? listRevision.pythonCode : undefined
+      const detailPython = detailRevision.rule.pythonExtraction ? detailRevision.pythonCode : undefined
+      if ((listRevision.rule.pythonExtraction && !listPython) || (detailRevision.rule.pythonExtraction && !detailPython)) {
+        throw new RepositoryError('missing-record', '采集规则缺少 Python 代码')
+      }
+      const combinedRule = { ...listRevision.rule, detail: detailRevision.rule.detail }
+      await this.resetFailedImages(id)
+      const reset = await this.repository.resetTaskProgress(id)
+      const queued = reset.status === 'queued'
+        ? reset
+        : await this.repository.transitionTask(id, reset.revision, 'queued')
+      const running = await this.repository.transitionTask(id, queued.revision, 'running')
+      const run: TaskRunRecord = {
+        id: TaskRunId(randomUUID()), taskId: id, attempt: this.repository.nextTaskRunAttempt(id), status: 'running',
+        startedAt: new Date().toISOString(), finishedAt: null, failure: null,
+      }
+      await this.repository.saveTaskRun(run)
+      const controller = new AbortController()
+      const active: ActiveRun = { runId: run.id, intent: 'run', completion: Promise.resolve(), controller }
+      const detailAiExtraction = detailRevision.rule.aiExtraction
+      const completion = this.execute(running, run, site, combinedRule, {
+        ...(detailAiExtraction ? { detailAiExtraction } : {}),
+        ...(listPython ? { extractListWithPython: async sample => parsePythonList(await this.runSavedPython(listPython, 'list', sample, controller.signal)) } : {}),
+        ...(detailPython ? { extractDetailWithPython: async sample => parsePythonDetail(await this.runSavedPython(detailPython, 'detail', sample, controller.signal)) } : {}),
+      }, controller.signal, active)
+      this.active.set(id, { ...active, completion })
+      this.resumeImages()
+      return running
+    } finally {
+      this.starting.delete(id)
+    }
   }
 
   async pauseTask(id: TaskId, expectedRevision: number): Promise<TaskRecord> {
@@ -379,9 +637,9 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   async close(): Promise<void> {
     this.imageController.abort()
     await Promise.allSettled(this.imageDownloads.values())
-    this.rewriteController.abort()
-    await Promise.allSettled(this.activeRewrites.values())
-    await Promise.all([...this.active.values()].map(async active => {
+    this.generationController.abort()
+    await Promise.allSettled([...this.activeRewrites.values(), ...this.activeRuleBuilds])
+    await Promise.all([...this.active.values()].map(async (active) => {
       active.intent = 'cancel'
       active.controller.abort('cancelled')
       await this.engine.cancel(active.runId)
@@ -391,8 +649,13 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   }
 
   private async saveSynchronizationTask(task: SyncTaskRecord): Promise<SyncTaskRecord> {
+    if (task.apkDestination) {
+      const { ftpId, root, directory } = task.apkDestination
+      const ftp = this.getFtp()
+      if (!(await ftp.list()).some(profile => profile.id === ftpId && profile.root === root)) throw new Error('请重新选择有效的 FTP 和目标目录')
+      await ftp.browse(ftpId, directory)
+    }
     if (!this.repository.syncTarget(task.targetId)) throw new RepositoryError('missing-record', `Sync target ${task.targetId} does not exist`)
-    const categories = await this.mysqlSync.categories(task.targetId)
     const scope = task.scope
     if (scope.mode === 'batch' && !this.repository.listTaskRuns().some(run => run.id === scope.runId)) {
       throw new RepositoryError('missing-record', `Collection batch ${scope.runId} does not exist`)
@@ -400,10 +663,11 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     if (scope.mode === 'fixed' && this.repository.articles(scope.articleIds).length !== scope.articleIds.length) {
       throw new RepositoryError('missing-record', 'One or more selected articles no longer exist')
     }
-    const articles = scope.mode === 'batch'
+    const articles = (scope.mode === 'batch'
       ? this.repository.listRunArticles(scope.runId)
-      : this.repository.articles(scope.articleIds)
-    const sourceCategories = new Set(articles.map(article => {
+      : this.repository.articles(scope.articleIds)).filter(canSynchronizeArticle)
+    if (!articles.length) throw new RepositoryError('invalid-transition', '所选范围内没有已完成仿写且可同步的文章')
+    const sourceCategories = new Set(articles.map((article) => {
       const value = article.fields.catType
       return (typeof value === 'string' ? value : value?.[0] ?? '').trim() || '未分类'
     }))
@@ -412,6 +676,7 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     if (categoryMappings.length !== sourceCategories.size || mappedSourceCategories.size !== sourceCategories.size || categoryMappings.some(mapping => !sourceCategories.has(mapping.sourceCategory))) {
       throw new RepositoryError('invalid-transition', 'Every source category must have exactly one target category mapping')
     }
+    const categories = await this.mysqlSync.categories(task.targetId)
     const targetCategories = new Map(categories.map(category => [category.id, category]))
     if (categoryMappings.some(mapping => !targetCategories.has(mapping.targetCategoryId))) {
       throw new RepositoryError('missing-record', 'One or more mapped target categories no longer exist')
@@ -441,15 +706,23 @@ export class SiteCrawlerService implements SiteCrawlerHost {
   private async waitForTaskImages(id: TaskId, signal: AbortSignal): Promise<void> {
     while (true) {
       signal.throwIfAborted()
-      const images = this.repository.taskImageStatus(id)
-      if (images.pending === 0) {
-        if (images.failed > 0) {
-          throw new RepositoryError('invalid-transition', `${images.failed} 张图片处理失败，请重试图片`)
-        }
-        return
-      }
+      if (this.repository.taskImageStatus(id).pending === 0) return
       await delay(500, undefined, { signal })
     }
+  }
+
+  private taskOutcome(id: TaskId, filtered = 0): { status: 'completed' | 'partial' | 'failed'; detail: string } {
+    return taskOutcomeFromStats(this.repository.taskArticleStats(id), filtered)
+  }
+
+  private async runSavedPython(code: string, ruleType: 'list' | 'detail', sample: AiRuleSample, signal: AbortSignal): Promise<string> {
+    const settings = this.repository.getSystemSettings()
+    const timeoutMs = Math.min(60_000, settings.requestTimeoutSeconds * 1000)
+    const result = await runPythonRule(this.subprocess, this.sandbox, { code, ruleType, argument: '', timeoutMs }, sample, signal)
+    if (result.timedOut) throw new Error('Python 采集脚本运行超时')
+    if (result.stdoutTruncated) throw new Error('Python 采集脚本输出超过上限')
+    if (result.exitCode !== 0 || result.signal) throw new Error(result.stderr.trim().slice(0, 2000) || 'Python 采集脚本运行失败')
+    return result.stdout
   }
 
   private async execute(
@@ -457,22 +730,37 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     run: TaskRunRecord,
     site: NonNullable<ReturnType<SiteCrawlerRepository['site']>>,
     rule: RuleTestRequest['rule'],
+    extractors: Pick<EngineRunRequest, 'detailAiExtraction' | 'extractListWithPython' | 'extractDetailWithPython'>,
     signal: AbortSignal,
     active: ActiveRun,
   ): Promise<void> {
+    let filtered = 0
     try {
       await this.engine.run({
-        task, run, site, rule, signal, ...this.repository.getSystemSettings(),
+        task, run, site, rule, signal, ...extractors, ...this.repository.getSystemSettings(),
         shouldSkipArticle: sourceUrl => this.repository.hasArticle(site.id, sourceUrl),
         onProgress: (discovered, processed, skipped) => this.repository.updateTaskProgress(task.id, discovered, processed, skipped).then(() => undefined),
-        onArticle: async article => {
+        onArticle: async (article) => {
           await this.repository.saveArticle({
             id: ArticleId(randomUUID()), taskId: task.id, runId: run.id, siteId: site.id, ...article,
             fields: rule.detail.contentType ? { ...article.fields, contentType: rule.detail.contentType } : article.fields,
+            collectionStatus: 'collected', collectionError: undefined,
             rewriteStatus: 'raw', rewrittenContent: '', rewritePrompt: '', createdAt: new Date().toISOString(),
           })
           this.resumeImages()
         },
+        onArticleFiltered: async (_url, article, filterReason) => {
+          await this.repository.saveArticle({ ...article, id: ArticleId(randomUUID()), taskId: task.id, runId: run.id, siteId: site.id,
+            fields: { ...article.fields, ...(rule.detail.contentType ? { contentType: rule.detail.contentType } : {}) },
+            collectionStatus: 'filtered', filterReason, rewriteStatus: 'raw', rewrittenContent: '', rewritePrompt: '', createdAt: new Date().toISOString() })
+          filtered += 1
+        },
+        onArticleFailure: async failure => this.repository.saveArticleFailure({
+          id: ArticleId(randomUUID()), taskId: task.id, runId: run.id, siteId: site.id,
+          sourceUrl: failure.sourceUrl, title: failure.title, fields: failure.fields ?? {}, downloadStatus: failure.downloadStatus, images: [],
+          collectionStatus: 'failed', collectionError: failure.error,
+          rewriteStatus: 'raw', rewrittenContent: '', rewritePrompt: '', createdAt: new Date().toISOString(),
+        }),
         onResource: async resource => this.repository.saveResource({
           id: ResourceId(randomUUID()), runId: run.id, siteId: site.id, ...resource, createdAt: new Date().toISOString(),
         }),
@@ -480,15 +768,24 @@ export class SiteCrawlerService implements SiteCrawlerHost {
       await this.waitForTaskImages(task.id, signal)
       const latest = this.repository.task(task.id)
       const intent = this.active.get(task.id)?.intent ?? active.intent
-      const finalStatus = intent === 'pause' ? 'paused' : intent === 'cancel' ? 'cancelled' : 'completed'
+      const outcome = this.taskOutcome(task.id, filtered)
+      const finalStatus = intent === 'pause' ? 'paused' : intent === 'cancel' ? 'cancelled' : outcome.status
       if (latest && (latest.status === 'running' || latest.status === 'pausing' || latest.status === 'cancelling')) {
         await this.repository.transitionTask(task.id, latest.revision, finalStatus)
       }
-      await this.repository.updateTaskRun(run.id, current => ({ ...current, status: finalStatus, finishedAt: new Date().toISOString() }))
+      await this.repository.updateTaskRun(run.id, current => ({
+        ...current,
+        status: finalStatus,
+        finishedAt: new Date().toISOString(),
+        failure: finalStatus === 'completed' || finalStatus === 'paused' || finalStatus === 'cancelled'
+          ? null
+          : { kind: 'navigation', code: finalStatus === 'partial' ? 'partial-failures' : 'run-failed', detail: outcome.detail, retryable: true },
+      }))
     } catch (error) {
       const latest = this.repository.task(task.id)
       const intent = this.active.get(task.id)?.intent ?? active.intent
-      const finalStatus = intent === 'pause' ? 'paused' : intent === 'cancel' ? 'cancelled' : 'failed'
+      const outcome = this.taskOutcome(task.id)
+      const finalStatus = intent === 'pause' ? 'paused' : intent === 'cancel' ? 'cancelled' : outcome.status
       if (latest && (latest.status === 'running' || latest.status === 'pausing' || latest.status === 'cancelling')) {
         await this.repository.transitionTask(task.id, latest.revision, finalStatus)
       }
@@ -497,7 +794,11 @@ export class SiteCrawlerService implements SiteCrawlerHost {
         status: finalStatus,
         finishedAt: new Date().toISOString(),
         failure: intent === 'run'
-          ? { kind: 'navigation', code: 'run-failed', detail: error instanceof Error ? error.message : String(error), retryable: true }
+          ? {
+              kind: 'navigation', code: finalStatus === 'partial' ? 'partial-failures' : 'run-failed',
+              detail: [outcome.detail, error instanceof Error ? error.message : String(error)].filter(Boolean).join('；'),
+              retryable: true,
+            }
           : { kind: 'cancelled', code: 'cancelled', detail: intent === 'pause' ? 'Run paused by the user' : 'Run cancelled by the user' },
       }))
     } finally {
@@ -505,10 +806,14 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     }
   }
 
-  private async removeArticles(ids: readonly ArticleId[]) {
+  private async removeArticles(ids: readonly ArticleId[], deleteFiles = true, taskResources?: readonly ResourceRecord[]) {
     const articles = this.repository.articles(ids)
-    const resources = this.repository.resourcesForArticles(articles)
+    const resources = taskResources ?? this.repository.resourcesForArticles(articles)
     const deletedArticles = await this.repository.deleteArticles(ids)
+    if (!deleteFiles) {
+      const deletedResources = await this.repository.deleteResources(resources.map(resource => resource.id))
+      return { deletedArticles, deletedResources, failedImages: 0 }
+    }
     let deletedResources = 0
     let failedImages = 0
     for (const resource of resources) {

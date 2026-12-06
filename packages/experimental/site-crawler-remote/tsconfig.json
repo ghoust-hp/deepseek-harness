@@ -5,6 +5,7 @@
   "exclude": ["src/**/*.spec.ts", "lib"],
   "references": [
     { "path": "../../../vendor/cordis" },
+    { "path": "../../client/connection/tsconfig.host.json" },
     { "path": "../../typert/protocol" },
     { "path": "../site-crawler-contract" }
   ]

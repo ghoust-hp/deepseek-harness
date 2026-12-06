@@ -9,10 +9,10 @@ export function LocalResourceImage({ id, alt, className }: { id?: string | undef
   useEffect(() => {
     if (!id || !element.current) return
     let active = true
-    const observer = new IntersectionObserver(entries => {
+    const observer = new IntersectionObserver((entries) => {
       if (!entries.some(entry => entry.isIntersecting)) return
       observer.disconnect()
-      void readResourceImage(id).then(result => {
+      void readResourceImage(id).then((result) => {
         if (!active) return
         setImage(result.ok ? { id, src: result.value } : { id, error: result.error.message })
       }).catch(() => {

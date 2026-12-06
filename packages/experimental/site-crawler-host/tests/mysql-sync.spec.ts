@@ -1,3 +1,5 @@
+import { ArticleId, ResourceId, SiteId, TaskRunId } from "@deepseek-ai/dsh-experimental-site-crawler-contract"
+import { orderedGallery } from "../src/article-images.ts"
 import { expect, it } from 'vitest'
 import { FieldMappingId, SyncTargetId, syncTargetRecordSchema, type FieldMappingRecord } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { normalizeFieldMapping } from '../src/mysql-sync.ts'
@@ -36,4 +38,18 @@ it('accepts existing target configurations and HTTP image origins', () => {
     .toBe(false)
   expect(syncTargetRecordSchema.safeParse({ ...target, imageOrigin: 'ftp://pic.example.com' }).success)
     .toBe(false)
+})
+
+it('publishes gallery members in photos order and rejects missing members', () => {
+  const sourceUrl = 'https://example.org/app'
+  const siteId = SiteId('s')
+  const article = { id: ArticleId('a'), siteId, sourceUrl, title: '', fields: { photos: ['/b','/a'] },
+    taskId: null, runId: null, rewriteStatus: 'raw', rewrittenContent: '', rewritePrompt: '', createdAt: 'now' } as const
+  const resources = ['body','a','cover','b'].map(path => ({ id: ResourceId(path), siteId, kind: 'image' as const,
+    runId: TaskRunId('run'), sourceUrl: new URL(path,sourceUrl).href, detailUrl:sourceUrl, relativePath:path,
+    storageRoot:'/tmp', sizeBytes:1, sha256:'0'.repeat(64), createdAt:'now' }))
+  for (const photos of [article.fields.photos, '/b,/a']) {
+    expect(orderedGallery({ ...article, fields: { photos } },resources).map(item => item.relativePath)).toEqual(['b','a'])
+  }
+  expect(() => orderedGallery({ ...article, fields: { photos: '/missing' } },resources)).toThrow('组图缺少')
 })

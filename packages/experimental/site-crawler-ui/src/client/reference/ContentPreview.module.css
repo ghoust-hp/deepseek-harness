@@ -1,0 +1,91 @@
+.trigger {
+  max-inline-size: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  cursor: pointer;
+}
+
+.dialog {
+  width: min(760px, 100%);
+  max-height: 100%;
+}
+
+.tabs {
+  align-self: flex-start;
+  max-inline-size: 100%;
+}
+
+.panel {
+  max-height: 55dvh;
+  margin-block-start: 0.75rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.source {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.article {
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.article > :first-child {
+  margin-top: 0;
+}
+
+.article :is(h1, h2, h3, h4, h5, h6) {
+  margin-block-end: 0.4em;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.article :is(h1, h2) {
+  font-size: 1.25em;
+}
+
+.article :is(p, ol, ul, blockquote, pre, table) {
+  margin-block: 0.65em;
+}
+
+.article :is(ol, ul) {
+  padding-inline-start: 1.5em;
+}
+
+.article ol {
+  list-style: decimal;
+}
+
+.article ul {
+  list-style: disc;
+}
+
+.article pre {
+  white-space: pre-wrap;
+}
+
+.article img {
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+.article :is(td, th) {
+  padding-inline: 0.5em;
+}

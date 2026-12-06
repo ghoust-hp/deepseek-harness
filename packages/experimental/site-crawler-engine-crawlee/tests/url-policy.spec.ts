@@ -6,6 +6,12 @@ describe('assertSafeUrl', () => {
   it('accepts an allowlisted public HTTP target', async () => {
     await expect(assertSafeUrl('https://downloads.example/app', { allowedHosts: ['downloads.example'], resolveAddresses: publicResolver })).resolves.toBeInstanceOf(URL)
   })
+  it('restricts rotating CDN names to the specified DNS zone and public addresses', async () => {
+    const policy = { allowedHosts: [], cdnDomains: ['tcdnos.com'], resolveAddresses: publicResolver }
+    await expect(assertSafeUrl('https://imtt.edge.tcdnos.com/app.apk', policy)).resolves.toBeInstanceOf(URL)
+    await expect(assertSafeUrl('https://not-tcdnos.com/app.apk', policy)).rejects.toMatchObject({ code: 'host-not-allowed' })
+    await expect(assertSafeUrl('https://edge.tcdnos.com/app.apk', { ...policy, resolveAddresses: async () => ['127.0.0.1'] })).rejects.toMatchObject({ code: 'private-address' })
+  })
   it('rejects protocols, credentials, foreign hosts, and private DNS answers', async () => {
     await expect(assertSafeUrl('file:///etc/passwd', { allowedHosts: ['downloads.example'], resolveAddresses: publicResolver })).rejects.toMatchObject({ code: 'unsupported-protocol' })
     await expect(assertSafeUrl('https://user:secret@downloads.example/app', { allowedHosts: ['downloads.example'], resolveAddresses: publicResolver })).rejects.toMatchObject({ code: 'credentials-forbidden' })

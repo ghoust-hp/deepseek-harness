@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { LocalQueryResult } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
-import { Button } from '../ui.tsx'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import { ArticleText, copyArticleField } from '../ArticleText.tsx'
+import { QueryActions } from '../QueryActions.tsx'
 import { useStore } from '../store.tsx'
 
 const descriptions: Record<string, string> = {
@@ -10,18 +12,22 @@ const descriptions: Record<string, string> = {
   sync_tasks: '同步任务', sync_logs: '同步日志', rewrite_prompts: '仿写提示词',
 }
 
-export default function DataQuery() {
+const defaultSql = "SELECT id, apptitle, apkname, apkpgname, title, collectionStatus, createdAt FROM crawler_articles ORDER BY createdAt DESC LIMIT 100"
+
+export default function DataQuery({ t }: PropsLocale<'siteCrawler'>) {
   const { queryLocalData } = useStore()
   const [tables, setTables] = useState<string[]>([])
   const [selected, setSelected] = useState('')
   const [schema, setSchema] = useState('')
-  const [sql, setSql] = useState("SELECT key, json_extract(value, '$.title') AS title, value FROM u_site_crawler_articles LIMIT 100")
+  const [sql, setSql] = useState(defaultSql)
   const [result, setResult] = useState<LocalQueryResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const execution = useRef(0)
+  const tableLookup = useRef(0)
   useEffect(() => {
     let cancelled = false
-    void queryLocalData("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").then(response => {
+    void queryLocalData("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").then((response) => {
       if (cancelled) return
       if (response.ok) setTables(response.value.rows.map(row => String(row[0])))
       else setError(response.error.message)
@@ -29,21 +35,36 @@ export default function DataQuery() {
     return () => { cancelled = true }
   }, [])
   const selectTable = async (table: string) => {
+    const request = ++tableLookup.current
     setSelected(table)
+    setSchema('')
     setSql('SELECT * FROM "' + table.replaceAll('"', '""') + '" LIMIT 100')
     const response = await queryLocalData("SELECT sql FROM sqlite_schema WHERE name = '" + table.replaceAll("'", "''") + "'")
+    if (request !== tableLookup.current) return
     if (response.ok) setSchema(String(response.value.rows[0]?.[0] ?? ''))
     else setError(response.error.message)
   }
-  const execute = async () => {
-    if (busy) return
+  const execute = async (statement: string) => {
+    const request = ++execution.current
     setBusy(true)
     setError('')
     try {
-      const response = await queryLocalData(sql)
+      const response = await queryLocalData(statement)
+      if (request !== execution.current) return
       if (response.ok) setResult(response.value)
       else setError(response.error.message)
-    } finally { setBusy(false) }
+    } catch (failure) {
+      if (request === execution.current) setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      if (request === execution.current) setBusy(false)
+    }
+  }
+  const reset = () => {
+    tableLookup.current += 1
+    setSelected('')
+    setSchema('')
+    setSql(defaultSql)
+    void execute(defaultSql)
   }
   return <div className="crawler-query">
     <aside>
@@ -53,15 +74,21 @@ export default function DataQuery() {
       </button>)}</div>
     </aside>
     <section>
-      <div className="crawler-query-editor">
-        <div className="crawler-query-toolbar"><strong>SQL 查询</strong><Button variant="primary" disabled={busy || !sql.trim()} onClick={() => void execute()}>{busy ? '查询中…' : '运行查询'}</Button></div>
+      <form className="crawler-query-editor" onSubmit={event => { event.preventDefault(); if (!busy && sql.trim()) void execute(sql) }}>
+        <div className="crawler-query-toolbar">
+          <strong>SQL 查询</strong>
+          <QueryActions t={t} queryDisabled={busy || !sql.trim()} queryLabel={t(busy ? 'queryRunning' : 'runQuery')} onReset={reset} />
+        </div>
         <textarea aria-label="SQL 查询" spellCheck={false} value={sql} onChange={event => setSql(event.target.value)} />
         {selected && <details><summary>表结构 · {selected}</summary><pre>{schema}</pre><p>SQLite 表没有原生注释。左侧显示业务说明；采集表使用 key 主键和 value JSON 存储字段，可用 json_extract 查询。</p></details>}
-      </div>
+      </form>
       <div className="crawler-query-results">
         <div className="crawler-query-toolbar"><strong>查询结果</strong><span>{result ? result.rows.length + ' 行' + (result.truncated ? ' · 已截取前 500 行' : '') : ''}</span></div>
         {error && <p role="alert">{error}</p>}
-        <div className="crawler-query-grid">{result ? <table><thead><tr>{result.columns.map((column, i) => <th key={i}>{column}</th>)}</tr></thead><tbody>{result.rows.map((row, i) => <tr key={i}>{row.map((value, j) => <td key={j} title={String(value ?? 'NULL')}>{value === null ? 'NULL' : String(value)}</td>)}</tr>)}</tbody></table> : <p>输入 SELECT 查询或选择左侧表，然后运行查询。</p>}</div>
+        <div className="crawler-query-grid">{result ? <table><thead><tr>{result.columns.map((column, i) => <th key={i}>{column}</th>)}</tr></thead><tbody>{result.rows.map((row, i) => <tr key={i}>{row.map((value, j) => {
+          const field = copyArticleField(result.columns[j] ?? '')
+          return <td key={j}><ArticleText value={String(value ?? 'NULL')} copyField={value === null ? undefined : field} t={t} /></td>
+        })}</tr>)}</tbody></table> : <p>输入 SELECT 查询或选择左侧表，然后运行查询。</p>}</div>
       </div>
     </section>
   </div>

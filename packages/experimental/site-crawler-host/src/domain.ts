@@ -1,5 +1,5 @@
 /** Durable site-crawler domain declaration. */
-import { crawlerSystemSettingsSchema, type CrawlerSystemSettings, crawlerRequestRateSchema, crawlerImageJobSchema, crawlerRequestTimeoutSchema, rewritePromptSettingsSchema, type RewritePromptSettings } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { apkDestinationSchema, taskMaxSizeMbSchema, crawlerSystemSettingsSchema, type CrawlerSystemSettings, crawlerRequestRateSchema, crawlerImageJobSchema, crawlerRequestTimeoutSchema, rewritePromptSettingsSchema, type RewritePromptSettings } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import {
   ArticleId,
@@ -92,6 +92,8 @@ const taskSchema: z.ZodType<TaskRecord> = z.object({
   endPage: z.number().int().positive(),
   storageRoot: z.string().max(4096).default(''),
   watermark: z.boolean().optional(),
+  maxSizeMb: taskMaxSizeMbSchema,
+  matchYyb: z.boolean().optional(),
   status: z.enum(taskStatuses),
   collected: z.number().int().nonnegative().default(0),
   total: z.number().int().nonnegative().default(0),
@@ -144,6 +146,10 @@ const articleSchema = z.object({
   title: z.string(),
   fields: z.record(z.string(), z.union([z.string(), z.array(z.string()).readonly()])),
   images: z.array(crawlerImageJobSchema).readonly().optional(),
+  collectionStatus: z.enum(['collected', 'failed', 'filtered']).optional(),
+  filterReason: z.string().optional(),
+  downloadStatus: z.enum(['failed', 'done']).optional(),
+  collectionError: z.string().optional(),
   rewriteStatus: z.enum(['raw', 'rewriting', 'done']).default('raw'),
   rewrittenContent: z.string().default(''),
   rewritePrompt: z.string().default(''),
@@ -170,6 +176,7 @@ const syncTaskSchema: z.ZodType<SyncTaskRecord> = z.object({
     z.object({ mode: z.literal('fixed'), articleIds: z.array(z.string().min(1).transform(ArticleId)).readonly() }),
   ]),
   categoryId: z.number().int().positive(), categoryName: z.string().min(1),
+  apkDestination: apkDestinationSchema.optional(),
   categoryMappings: z.array(z.object({
     sourceCategory: z.string().min(1), targetCategoryId: z.number().int().positive(), targetCategoryName: z.string().min(1),
   })).readonly().optional(),
@@ -212,3 +219,10 @@ export const siteCrawlerDomainSpec = defineDomain({
 })
 
 export type SiteCrawlerDomainSpec = typeof siteCrawlerDomainSpec
+
+// Articles and files use the column tables declared in collection-schema.ts.
+const { articles, resources, ...settingsAndTasks } = siteCrawlerDomainSpec.tables
+export const crawlerMetadataSpec = defineDomain({ ...siteCrawlerDomainSpec, version: 3, compatibleVersions: [1, 2], tables: settingsAndTasks })
+
+/** Physical columns are maintained by the crawler on the same SQLite connection as collection records. */
+export const crawlerColumnDomain = defineDomain({ name: 'site_crawler', version: 4, compatibleVersions: [1, 2, 3], layout: 'per-record', tables: {} })

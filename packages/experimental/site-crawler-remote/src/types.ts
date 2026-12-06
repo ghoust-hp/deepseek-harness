@@ -8,6 +8,7 @@ export interface SiteCrawlerSnapshot {
   readonly ruleRevisions: readonly RuleRevisionRecord[]
   readonly tasks: readonly TaskRecord[]
   readonly resources: ReturnType<Context['siteCrawler']['listResources']>
+  readonly taskStats?: Readonly<Record<string, ReturnType<Context['siteCrawler']['taskArticleStats']>>>
   readonly articles: ReturnType<Context['siteCrawler']['listArticles']>
   readonly syncTargets: readonly SyncTargetSummary[]
   readonly fieldMappings: readonly FieldMappingRecord[]

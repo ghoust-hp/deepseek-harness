@@ -2,9 +2,11 @@
 import type { RewritePromptSettings } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import {
-  canTransitionTask,
+  canTransitionTask, articleCollectionReadiness, type ArticlePage, type TaskArticleStats,
   defaultCrawlerRequestTimeout,
+  defaultSoftwareDownloadTimeout,
   defaultCrawlerRequestRate,
+  defaultTaskMaxSizeMb,
   type ArticleId,
   type ArticleRecord,
   type CrawlRequestId,
@@ -12,13 +14,14 @@ import {
   type CrawlerImageJob,
   type ResourceId,
   type ResourceRecord,
-  type RuleId,
+  RuleId,
   type RuleRecord,
   type RuleRevisionId,
   type RuleRevisionRecord,
   type SiteId,
   type SiteRecord,
-  type TaskId,
+  type TaskArticleQuery,
+  TaskId,
   type TaskRecord,
   type TaskRunId,
   type TaskRunRecord,
@@ -27,10 +30,28 @@ import {
   type FieldMappingId, type FieldMappingRecord, type SyncRunId, type SyncRunRecord,
   type SyncTaskId, type SyncTaskRecord, type SyncLogId, type SyncLogRecord,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
-import type { SiteCrawlerDomainSpec } from './domain.ts'
+import type { crawlerMetadataSpec } from './domain.ts'
 import { RepositoryError } from './errors.ts'
 
+export interface ArticlePageFilter {
+  siteId?: SiteId | null
+  taskId?: TaskId
+  keyword: string
+  contentStatus: TaskArticleQuery['contentStatus']
+  imageStatus?: TaskArticleQuery['imageStatus']
+  rewriteStatus?: ArticleRecord['rewriteStatus'] | 'all'
+}
+
 export interface RepositoryTables {
+  pagedResources?(page: number, pageSize: number, siteId: SiteId | null, kind: ResourceRecord['kind'] | null, keyword: string): { items: ResourceRecord[]; total: number; page: number; pageSize: number }
+  listManagementPage?(kind: string, page: number, pageSize: number, siteId: string, keyword: string, status: string): { ids: string[]; total: number; statusCounts: Record<string, number> }
+  pagedRuleIds?(page: number, pageSize: number, siteId: SiteId | null): { ids: RuleId[]; total: number }
+  pagedSyncLogIds?(page: number, pageSize: number, taskId: SyncTaskId): { ids: SyncLogId[]; total: number }
+  taskStats?(id: TaskId): TaskArticleStats
+  pageArticles?(page: number, pageSize: number, filter: ArticlePageFilter): ArticlePage
+  pageResources?(articles: readonly ArticleRecord[]): readonly ResourceRecord[]
+  findArticle?(siteId: SiteId, sourceUrl: string, taskId?: TaskId | null): ArticleRecord | undefined
+  hasCollectedArticle?(siteId: SiteId, sourceUrl: string): boolean
   readonly sites: KvTable<SiteId, SiteRecord>
   readonly rules: KvTable<RuleId, RuleRecord>
   readonly ruleRevisions: KvTable<RuleRevisionId, RuleRevisionRecord>
@@ -51,7 +72,7 @@ export interface RepositoryTables {
 }
 
 /** Project the declared domain into stable repository table names. */
-export function repositoryTables(domain: Domain<SiteCrawlerDomainSpec>): RepositoryTables {
+export function repositoryTables(domain: Domain<typeof crawlerMetadataSpec>, collection: Pick<RepositoryTables, 'articles' | 'resources'>): RepositoryTables {
   return {
     sites: domain.table('sites'),
     rules: domain.table('rules'),
@@ -59,8 +80,7 @@ export function repositoryTables(domain: Domain<SiteCrawlerDomainSpec>): Reposit
     tasks: domain.table('tasks'),
     taskRuns: domain.table('task_runs'),
     crawlRequests: domain.table('crawl_requests'),
-    resources: domain.table('resources'),
-    articles: domain.table('articles'),
+    ...collection,
     syncTargets: domain.table('sync_targets'),
     fieldMappings: domain.table('field_mappings'),
     syncRuns: domain.table('sync_runs'),
@@ -89,9 +109,15 @@ export class SiteCrawlerRepository {
     const current = this.tables.sites.get(id)
     if (!current) throw new RepositoryError('missing-record', `Site ${id} does not exist`)
     if (current.revision !== expectedRevision) throw new RepositoryError('revision-conflict', `Site ${id} changed before this operation`)
-    const referenced = [...this.tables.rules.entries()].some(([, rule]) => rule.siteId === id)
-      || [...this.tables.tasks.entries()].some(([, task]) => task.siteId === id)
-    if (referenced) throw new RepositoryError('invalid-transition', `Site ${id} is still referenced by rules or tasks`)
+    const tasks = this.listTasks().filter(task => task.siteId === id)
+    const rules = this.listRules().filter(rule => rule.siteId === id)
+    if (tasks.length || rules.length) {
+      const references = [
+        ...tasks.map(task => `采集任务「${task.name}」`),
+        ...rules.map(rule => `采集规则「${rule.name}」`),
+      ]
+      throw new RepositoryError('invalid-transition', `站点「${current.name}」仍在使用中：${references.join('、')}。请先解除引用，再删除站点。`)
+    }
     await this.tables.sites.delete(id)
   }
 
@@ -99,7 +125,26 @@ export class SiteCrawlerRepository {
     return [...this.tables.rules.entries()].map(([, value]) => value).sort((left, right) => left.name.localeCompare(right.name))
   }
 
+  listManagementPage(kind: string, page: number, pageSize: number, siteId: string, keyword: string, status: string) {
+    if (!this.tables.listManagementPage) throw new Error('数据库分页未配置')
+    const { ids, total, statusCounts } = this.tables.listManagementPage(kind, page, pageSize, siteId, keyword, status)
+    const tasks = kind === 'tasks' ? ids.map(id => this.tables.tasks.get(TaskId(id))!) : []
+    const ruleIds = kind === 'rules' ? ids.map(RuleId) : [...new Set(tasks.flatMap(task => [task.listRuleId, task.detailRuleId]))]
+    const rules = ruleIds.flatMap(id => this.tables.rules.get(id) ?? [])
+    const ruleRevisions = rules.flatMap(rule => rule.activeRevisionId ? this.tables.ruleRevisions.get(rule.activeRevisionId) ?? [] : [])
+    const taskStats = Object.fromEntries(tasks.map(task => [task.id, this.taskArticleStats(task.id)]))
+    return { rules, ruleRevisions, tasks, taskStats, statusCounts, total }
+  }
+
   listRulesPage(page: number, pageSize: number, siteId: SiteId | null) {
+    if (this.tables.pagedRuleIds) {
+      const { ids, total } = this.tables.pagedRuleIds(page, pageSize, siteId)
+      const items = ids.map(id => {
+        const rule = this.tables.rules.get(id)!
+        return { rule, activeRevision: rule.activeRevisionId ? this.tables.ruleRevisions.get(rule.activeRevisionId) ?? null : null }
+      })
+      return { items, page, pageSize, total }
+    }
     const filtered = this.listRules().filter(rule => siteId === null || rule.siteId === siteId)
     const start = (page - 1) * pageSize
     return {
@@ -181,7 +226,8 @@ export class SiteCrawlerRepository {
     const current = this.tables.tasks.get(task.id)
     if (expectedRevision === null && task.status !== 'queued') throw new RepositoryError('invalid-transition', 'A new task must be queued')
     if (current && task.status !== current.status) throw new RepositoryError('invalid-transition', 'Task status changes must use transitionTask')
-    return this.save(this.tables.tasks, task.id, task, expectedRevision)
+    const maxSizeMb = task.maxSizeMb === undefined ? (current ? current.maxSizeMb : defaultTaskMaxSizeMb) : task.maxSizeMb
+    return this.save(this.tables.tasks, task.id, { ...task, maxSizeMb, matchYyb: task.matchYyb ?? current?.matchYyb ?? false }, expectedRevision)
   }
 
   async transitionTask(id: TaskId, expectedRevision: number, next: TaskStatus): Promise<TaskRecord> {
@@ -227,10 +273,16 @@ export class SiteCrawlerRepository {
     await tasks.deleteMany([...tasks.keys()])
   }
 
-  async clearTaskProgress(id: TaskId): Promise<void> {
+  async resetTaskProgress(id: TaskId): Promise<TaskRecord> {
     const task = this.tables.tasks.get(id)
     if (!task) throw new RepositoryError('missing-record', `Task ${id} does not exist`)
-    await this.tables.tasks.put(id, { ...task, revision: task.revision + 1, collected: 0, total: 0, skipped: 0, updatedAt: new Date().toISOString() })
+    return this.tables.tasks.update(id, current => ({
+      ...current, revision: current.revision + 1, collected: 0, total: 0, skipped: 0, updatedAt: new Date().toISOString(),
+    }))
+  }
+
+  async clearTaskProgress(id: TaskId): Promise<void> {
+    await this.resetTaskProgress(id)
   }
 
   listResources(): readonly ResourceRecord[] {
@@ -238,8 +290,9 @@ export class SiteCrawlerRepository {
   }
 
   listResourcesPage(page: number, pageSize: number, siteId: SiteId | null, kind: ResourceRecord['kind'] | null, keyword: string) {
+    if (this.tables.pagedResources) return this.tables.pagedResources(page, pageSize, siteId, kind, keyword)
     const needle = keyword.trim().toLocaleLowerCase()
-    const filtered = this.listResources().filter(resource => {
+    const filtered = this.listResources().filter((resource) => {
       if (siteId && resource.siteId !== siteId) return false
       if (kind && resource.kind !== kind) return false
       return !needle || [resource.sourceUrl, resource.detailUrl, resource.relativePath].some(value => value.toLocaleLowerCase().includes(needle))
@@ -252,9 +305,12 @@ export class SiteCrawlerRepository {
     return [...this.tables.articles.entries()].map(([, value]) => value).sort((left, right) => right.createdAt.localeCompare(left.createdAt))
   }
 
-  listArticlesPage(page: number, pageSize: number, siteId: SiteId | null, keyword: string) {
+  listArticlesPage(page: number, pageSize: number, siteId: SiteId | null, keyword: string, contentStatus: TaskArticleQuery['contentStatus'] = 'all', rewriteStatus: ArticleRecord['rewriteStatus'] | 'all' = 'all') {
+    if (this.tables.pageArticles) return this.tables.pageArticles(page, pageSize, { siteId, keyword, contentStatus, rewriteStatus })
     const needle = keyword.trim().toLocaleLowerCase()
-    const filtered = this.listArticles().filter(article => {
+    const filtered = this.listArticles().filter((article) => {
+      if (rewriteStatus !== 'all' && (article.rewriteStatus !== rewriteStatus || articleCollectionReadiness(article) !== 'ready')) return false
+      if (contentStatus !== 'all' && (article.collectionStatus ?? 'collected') !== contentStatus) return false
       if (siteId && article.siteId !== siteId) return false
       if (!needle) return true
       return [article.title, article.sourceUrl, ...Object.values(article.fields).flat()].some(value => value.toLocaleLowerCase().includes(needle))
@@ -263,12 +319,50 @@ export class SiteCrawlerRepository {
     return { items: filtered.slice(start, start + pageSize), page, pageSize, total: filtered.length }
   }
 
-  listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number) {
-    const runIds = new Set([...this.tables.taskRuns.entries()].filter(([, run]) => run.taskId === taskId).map(([id]) => id))
-    const legacyUrls = new Set(this.listResources().filter(resource => runIds.has(resource.runId)).map(resource => resource.detailUrl))
-    const filtered = this.listArticles().filter(article => article.taskId === taskId || (!article.taskId && legacyUrls.has(article.sourceUrl)))
+  listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number, query: TaskArticleQuery = { keyword: '', contentStatus: 'all', imageStatus: 'all' }) {
+    if (this.tables.pageArticles) return this.tables.pageArticles(page, pageSize, { taskId, ...query })
+    const needle = query.keyword.trim().toLocaleLowerCase()
+    const filtered = this.taskArticles(taskId).filter((article) => {
+      const contentStatus = article.collectionStatus ?? 'collected'
+      if (query.contentStatus !== 'all' && contentStatus !== query.contentStatus) return false
+      const images = article.images ?? []
+      const imageStatus = images.length === 0 ? 'none'
+        : images.some(image => image.status === 'failed') ? 'failed'
+          : images.some(image => image.status === 'pending') ? 'pending'
+            : 'done'
+      if (query.imageStatus !== 'all' && imageStatus !== query.imageStatus) return false
+      if (!needle) return true
+      return [article.title, article.sourceUrl, article.collectionError ?? '', ...Object.values(article.fields).flat()]
+        .some(value => value.toLocaleLowerCase().includes(needle))
+    })
     const start = (page - 1) * pageSize
     return { items: filtered.slice(start, start + pageSize), page, pageSize, total: filtered.length }
+  }
+
+  /** Aggregate one task's article and image outcomes for final status selection. */
+  taskArticleStats(taskId: TaskId): TaskArticleStats {
+    if (this.tables.taskStats) return this.tables.taskStats(taskId)
+    let collected = 0
+    let failedContent = 0
+    let imagesDone = 0
+    let imagesFailed = 0
+    let imagesPending = 0
+    for (const article of this.taskArticles(taskId)) {
+      if ((article.collectionStatus ?? 'collected') === 'failed') failedContent += 1
+      else if (article.collectionStatus !== 'filtered') collected += 1
+      for (const image of article.images ?? []) {
+        if (image.status === 'done') imagesDone += 1
+        else if (image.status === 'failed') imagesFailed += 1
+        else imagesPending += 1
+      }
+    }
+    return { collected, failedContent, imagesDone, imagesFailed, imagesPending }
+  }
+
+  private taskArticles(taskId: TaskId): readonly ArticleRecord[] {
+    const runIds = new Set([...this.tables.taskRuns.entries()].filter(([, run]) => run.taskId === taskId).map(([id]) => id))
+    const legacyUrls = new Set(this.listResources().filter(resource => runIds.has(resource.runId)).map(resource => resource.detailUrl))
+    return this.listArticles().filter(article => article.taskId === taskId || (!article.taskId && legacyUrls.has(article.sourceUrl)))
   }
 
   listRunArticles(runId: TaskRunId): readonly ArticleRecord[] {
@@ -291,8 +385,27 @@ export class SiteCrawlerRepository {
   }
 
   resourcesForArticles(articles: readonly ArticleRecord[]): readonly ResourceRecord[] {
+    return this.allResourcesForArticles(articles).filter(resource => resource.kind === 'image')
+  }
+
+  allResourcesForArticles(articles: readonly ArticleRecord[]): readonly ResourceRecord[] {
+    if (this.tables.pageResources) return this.tables.pageResources(articles)
     const urls = new Set(articles.map(article => article.sourceUrl))
-    return this.listResources().filter(resource => resource.kind === 'image' && urls.has(resource.detailUrl))
+    return this.listResources().filter(resource => urls.has(resource.detailUrl))
+  }
+
+  /** Resources produced by any run of one task, including rows left after article deletion. */
+  resourcesForTask(id: TaskId): readonly ResourceRecord[] {
+    const runIds = new Set([...this.tables.taskRuns.entries()]
+      .filter(([, run]) => run.taskId === id)
+      .map(([runId]) => runId))
+    return this.listResources().filter(resource => runIds.has(resource.runId))
+  }
+
+  /** Resolve the package saved for this site and article, preferring its matched store URL. */
+  articleApk(article: ArticleRecord): ResourceRecord | undefined {
+    return this.listResources().find(resource => resource.siteId === article.siteId && resource.detailUrl === article.sourceUrl &&
+      (resource.kind === 'apk' || resource.kind === 'xapk') && (!article.fields.downloadUrl || resource.sourceUrl === article.fields.downloadUrl))
   }
 
   resource(id: ResourceId): ResourceRecord | undefined { return this.tables.resources.get(id) }
@@ -337,10 +450,10 @@ export class SiteCrawlerRepository {
   }
   getSystemSettings(): CrawlerSystemSettings {
     const current = this.tables.crawlerSettings.get('settings')
-    if (current) return current
+    if (current) return { ...current, softwareDownloadTimeoutSeconds: current.softwareDownloadTimeoutSeconds ?? defaultSoftwareDownloadTimeout }
     const rate = this.tables.requestRates.get('requests_per_minute') ?? defaultCrawlerRequestRate
     return {
-      detailConcurrency: 0, imageConcurrency: 0,
+      detailConcurrency: 0, imageConcurrency: 0, softwareDownloadTimeoutSeconds: defaultSoftwareDownloadTimeout,
       requestIntervalSeconds: Math.ceil(60_000 / rate) / 1000,
       requestTimeoutSeconds: this.tables.systemSettings.get('request_timeout_seconds') ?? defaultCrawlerRequestTimeout,
     }
@@ -436,6 +549,10 @@ export class SiteCrawlerRepository {
   }
 
   listSyncLogsPage(taskId: SyncTaskId, page: number, pageSize: number) {
+    if (this.tables.pagedSyncLogIds) {
+      const { ids, total } = this.tables.pagedSyncLogIds(page, pageSize, taskId)
+      return { items: ids.map(id => this.tables.syncLogs.get(id)!), page, pageSize, total }
+    }
     const items = [...this.tables.syncLogs.entries()].map(([, value]) => value)
       .filter(log => log.taskId === taskId).sort((left, right) => right.createdAt.localeCompare(left.createdAt))
     const start = (page - 1) * pageSize
@@ -477,27 +594,89 @@ export class SiteCrawlerRepository {
     }
   }
 
-  /** Update only image work so concurrent rewrites preserve both results. */
+  /** Apply image results and body references to the latest article together. */
   async updateArticleImages(id: ArticleId, update: (article: ArticleRecord) => ArticleRecord): Promise<void> {
     if (!this.tables.articles.get(id)) return
     await this.tables.articles.update(id, update)
   }
 
+  articleBySource(siteId: SiteId, sourceUrl: string, taskId?: TaskId | null): ArticleRecord | undefined {
+    if (this.tables.findArticle) return this.tables.findArticle(siteId, sourceUrl, taskId)
+    return [...this.tables.articles.entries()].find(([, article]) => article.siteId === siteId && article.sourceUrl === sourceUrl && ((article.collectionStatus ?? 'collected') === 'collected' || article.taskId === taskId || !article.taskId))?.[1]
+  }
   async saveArticle(article: ArticleRecord): Promise<void> {
-    if (this.hasArticle(article.siteId, article.sourceUrl)) return
-    await this.tables.articles.put(article.id, article)
+    const existing = this.articleBySource(article.siteId, article.sourceUrl, article.taskId)
+    if (!existing) {
+      await this.tables.articles.put(article.id, article)
+      return
+    }
+    if ((existing.collectionStatus ?? 'collected') === 'collected') return
+    await this.tables.articles.put(existing.id, {
+      ...article,
+      id: existing.id,
+      taskId: article.taskId ?? existing.taskId,
+      createdAt: existing.createdAt,
+      collectionStatus: article.collectionStatus ?? 'collected',
+      collectionError: undefined,
+    })
   }
   hasArticle(siteId: SiteId, sourceUrl: string): boolean {
-    return [...this.tables.articles.entries()].some(([, article]) => article.siteId === siteId && article.sourceUrl === sourceUrl)
+    if (this.tables.hasCollectedArticle) return this.tables.hasCollectedArticle(siteId, sourceUrl)
+    return [...this.tables.articles.entries()].some(([, article]) =>
+      article.siteId === siteId && article.sourceUrl === sourceUrl && (article.collectionStatus ?? 'collected') === 'collected')
+  }
+  async saveArticleFailure(article: ArticleRecord): Promise<void> {
+    const existing = this.articleBySource(article.siteId, article.sourceUrl, article.taskId)
+    if (!existing) {
+      await this.tables.articles.put(article.id, article)
+      return
+    }
+    if ((existing.collectionStatus ?? 'collected') === 'collected') return
+    await this.tables.articles.put(existing.id, {
+      ...article,
+      id: existing.id,
+      createdAt: existing.createdAt,
+      taskId: article.taskId ?? existing.taskId,
+      runId: article.runId ?? existing.runId,
+      title: article.title,
+      collectionStatus: 'failed',
+      collectionError: article.collectionError,
+    })
   }
   async saveResource(resource: ResourceRecord): Promise<void> { await this.tables.resources.put(resource.id, resource) }
 
   /** Mark process-owned transient states as interrupted after restart. */
   async recoverInterrupted(): Promise<number> {
+    const packages = new Map<string, ResourceRecord[]>()
+    for (const resource of this.listResources()) {
+      if (resource.kind !== 'apk' && resource.kind !== 'xapk') continue
+      const key = JSON.stringify([resource.siteId, resource.detailUrl])
+      const entries = packages.get(key) ?? []
+      entries.push(resource)
+      packages.set(key, entries)
+    }
+    for (const [id, article] of this.tables.articles.entries()) {
+      const { yybDownloadUrl, contenturl, link, ...fields } = article.fields
+      const original = fields.downloadUrl || yybDownloadUrl
+      const saved = packages.get(JSON.stringify([article.siteId, article.sourceUrl]))?.find(resource =>
+        (!original || resource.sourceUrl === original) && (!article.runId || article.runId === resource.runId))
+      const backfill = !article.downloadStatus && saved && article.collectionStatus !== 'failed' && article.collectionStatus !== 'filtered'
+      if (!backfill && yybDownloadUrl === undefined && link === undefined && contenturl === undefined) continue
+      const downloadUrl = original || saved?.sourceUrl
+      await this.tables.articles.put(id, { ...article, ...(backfill ? { downloadStatus: 'done' } : {}),
+        fields: downloadUrl ? { ...fields, downloadUrl } : fields })
+    }
+    for (const [id, mapping] of this.tables.fieldMappings.entries()) {
+      const aliases: Record<string, string> = { 'fields.yybDownloadUrl': 'fields.downloadUrl', 'fields.contenturl': 'sourceUrl', 'fields.link': 'sourceUrl', contenturl: 'sourceUrl', link: 'sourceUrl' }
+      if (!Object.values(mapping.fields).some(key => Object.hasOwn(aliases, key))) continue
+      const fields = Object.fromEntries(Object.entries(mapping.fields).map(([column, source]) =>
+        [column, Object.hasOwn(aliases, source) ? aliases[source]! : source]))
+      await this.tables.fieldMappings.put(id, { ...mapping, fields })
+    }
     let recovered = 0
     for (const [id, task] of this.tables.tasks.entries()) {
       if (task.status !== 'running' && task.status !== 'pausing' && task.status !== 'cancelling') continue
-      await this.tables.tasks.update(id, (latest) => ({
+      await this.tables.tasks.update(id, latest => ({
         ...latest,
         status: 'interrupted',
         revision: latest.revision + 1,
@@ -507,7 +686,7 @@ export class SiteCrawlerRepository {
     }
     for (const [id, run] of this.tables.taskRuns.entries()) {
       if (run.status !== 'running' && run.status !== 'pausing' && run.status !== 'cancelling') continue
-      await this.tables.taskRuns.update(id, (latest) => ({
+      await this.tables.taskRuns.update(id, latest => ({
         ...latest,
         status: 'interrupted',
         finishedAt: new Date().toISOString(),

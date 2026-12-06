@@ -1,18 +1,20 @@
+import type { ManagementPage } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 /** Authenticated Remote surface for the site-crawler business capability. */
 import { z } from 'zod'
+import type {} from '@deepseek-ai/dsh-client-connection'
 import type { RewritePromptSettings } from '@deepseek-ai/dsh-experimental-site-crawler-contract/types'
-import { crawlerSystemSettingsSchema, rewritePromptSettingsSchema } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { ftpConnectionSchema, ftpIdSchema, ftpPathSchema, crawlerSystemSettingsSchema, rewritePromptSettingsSchema, siteCrawlerResourceImageId, siteCrawlerResourceImagePath, taskArticleQuerySchema } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type {
-  DetailSourceTestRequest, DetailSourceTestResult, ListSourceTestRequest, ListSourceTestResult, PythonRuleRunRequest, PythonRuleRunResult, RuleRecord, RuleRevisionRecord, RuleTestRequest, RuleTestResult,
+  FtpId, FtpEntry, FtpSummary, FtpConnection, AiRuleRequest, AiRuleResult, DetailSourceTestRequest, DetailSourceTestResult, ListSourceTestRequest, ListSourceTestResult, PythonRuleRunRequest, PythonRuleRunResult, RuleRecord, RuleRevisionRecord, RuleTestRequest, RuleTestResult,
   ArticleId, ResourceId, SiteId, SiteRecord, TaskId, TaskRecord, TaskRunId,
   RuleId,
   SyncTargetId, FieldMappingId, SyncTargetRecord, FieldMappingRecord, SyncTaskId, SyncTaskRecord,
-  CrawlerSystemSettings, CrawlerOverview, LocalQueryResult, ArticleSyncStatus, ArticleDeleteResult, ArticlePage, ArticleRecord, MysqlCategory, MysqlColumn, ResourcePage, RulePage, SyncLogPage, SyncResult, SyncTargetSummary,
+  CrawlerSystemSettings, CrawlerOverview, LocalQueryResult, ArticleSyncStatus, ArticleDeleteResult, ArticlePage, ArticleRecord, MysqlCategory, MysqlColumn, ResourcePage, RulePage, SyncLogPage, SyncResult, SyncTargetSummary, TaskArticleQuery,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract/types'
 import type { SiteCrawlerSnapshot } from './types.ts'
-import { detailSourceTestRequestSchema, fieldMappingRecordSchema, listSourceTestRequestSchema, pythonRuleRunRequestSchema, ruleRecordSchema, ruleRevisionRecordSchema, ruleTestRequestSchema, siteRecordSchema, syncTargetRecordSchema, syncTaskRecordSchema, taskRecordSchema } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { aiRuleRequestSchema, detailSourceTestRequestSchema, fieldMappingRecordSchema, listSourceTestRequestSchema, pythonRuleRunRequestSchema, ruleRecordSchema, ruleRevisionRecordSchema, ruleTestRequestSchema, siteRecordSchema, syncTargetRecordSchema, syncTaskRecordSchema, taskRecordSchema } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 
 export type { SiteCrawlerSnapshot } from './types.ts'
 
@@ -21,21 +23,65 @@ export class SiteCrawlerRemote extends TypertRemoteService {
   static inject = ['siteCrawler']
 
   /** @param ctx - Host carrying the crawler service. */
-  constructor(ctx: Context) { super(ctx, 'siteCrawlerRemote', { namespace: 'siteCrawler' }) }
+  constructor(ctx: Context) {
+    super(ctx, 'siteCrawlerRemote', { namespace: 'siteCrawler' })
+    ctx.inject(['connection'], (scope) => {
+      scope.effect(() => scope.connection.fetch.register({
+        path: siteCrawlerResourceImagePath,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: request => this.serveResourceImage(request),
+      }), 'site-crawler: article image preview')
+    })
+  }
+
+  private async serveResourceImage(request: Request): Promise<Response> {
+    const url = new URL(request.url)
+    const id = siteCrawlerResourceImageId(url.pathname + url.search)
+    const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+    if (!id) return new Response(null, { status: 400, headers })
+    try {
+      const image = await this.ctx.siteCrawler.readResourceImage(id)
+      const mimeEnd = image.indexOf(';')
+      const bytes = Uint8Array.from(Buffer.from(image.slice(image.indexOf(',') + 1), 'base64'))
+      return new Response(bytes, { headers: { ...headers, 'Content-Type': image.slice(5, mimeEnd) } })
+    } catch (error) {
+      if (!(error instanceof Error)) throw error
+      const code = 'code' in error ? error.code : undefined
+      const status = code === 'missing-record' || code === 'ENOENT' ? 404 : code === 'invalid-transition' ? 403 : 500
+      return new Response(null, { status, headers })
+    }
+  }
 
   /** @returns current durable dashboard state. */
   @Remote
-  snapshot(): SiteCrawlerSnapshot {
+  snapshot(): SiteCrawlerSnapshot { return this.pageSnapshot('full') }
+
+  /** @param page - Dashboard page requesting its initial data.
+   * @returns Metadata and the collections used by that page.
+   */
+  @Remote
+  pageSnapshot(page: string): SiteCrawlerSnapshot {
+    if (page === 'tasks' || page === 'rules') return {
+      sites: this.ctx.siteCrawler.listSites(), rules: [], ruleRevisions: [], tasks: [], resources: [], articles: [],
+      syncTargets: [], fieldMappings: [], syncRuns: [], taskRuns: [], syncTasks: [],
+    }
+    const tasks = this.ctx.siteCrawler.listTasks()
     return {
       sites: this.ctx.siteCrawler.listSites(), rules: this.ctx.siteCrawler.listRules(),
-      ruleRevisions: this.ctx.siteCrawler.listRuleRevisions(), tasks: this.ctx.siteCrawler.listTasks(),
-      resources: this.ctx.siteCrawler.listResources(), articles: this.ctx.siteCrawler.listArticles(),
+      ruleRevisions: this.ctx.siteCrawler.listRuleRevisions(), tasks,
+      resources: ['full','storage','sync'].includes(page) ? this.ctx.siteCrawler.listResources() : [],
+      articles: ['full','sync'].includes(page) ? this.ctx.siteCrawler.listArticles() : [],
+      ...(page === 'tasks' ? { taskStats: Object.fromEntries(tasks.map(task => [task.id, this.ctx.siteCrawler.taskArticleStats(task.id)])) } : {}),
       syncTargets: this.ctx.siteCrawler.listSyncTargets(), fieldMappings: this.ctx.siteCrawler.listFieldMappings(), syncRuns: this.ctx.siteCrawler.listSyncRuns(),
       taskRuns: this.ctx.siteCrawler.listTaskRuns(), syncTasks: this.ctx.siteCrawler.listSyncTasks(),
     }
   }
 
   /** @returns one filtered page of persisted rules. */
+  @Remote
+  listManagementPage(kind: string, page: number, pageSize: number, siteId: string, keyword: string, status: string): ManagementPage { return this.ctx.siteCrawler.listManagementPage(kind, page, pageSize, siteId, keyword, status) }
+
   @Remote
   listRulesPage(page: number, pageSize: number, siteId: SiteId | null): RulePage { return this.ctx.siteCrawler.listRulesPage(page, pageSize, siteId) }
 
@@ -99,6 +145,12 @@ export class SiteCrawlerRemote extends TypertRemoteService {
     return this.ctx.siteCrawler.testDetailSource(detailSourceTestRequestSchema.parse(request))
   }
 
+  /** @param request - rule draft and optional repair feedback. @returns the validated draft and preview. */
+  @Remote
+  buildAiRule(request: AiRuleRequest): Promise<AiRuleResult> {
+    return this.ctx.siteCrawler.buildAiRule(aiRuleRequestSchema.parse(request))
+  }
+
   /** @param request - bounded Python source and argument. @returns real process output and exit facts. */
   @Remote
   runPythonRule(request: PythonRuleRunRequest): Promise<PythonRuleRunResult> {
@@ -125,12 +177,14 @@ export class SiteCrawlerRemote extends TypertRemoteService {
 
   /** @returns one filtered page of persisted articles. */
   @Remote
-  listArticlesPage(page: number, pageSize: number, siteId: SiteId | null, keyword: string): ArticlePage {
-    return this.ctx.siteCrawler.listArticlesPage(page, pageSize, siteId, keyword)
+  listArticlesPage(page: number, pageSize: number, siteId: SiteId | null, keyword: string, contentStatus: string, rewriteStatus: string): ArticlePage {
+    return this.ctx.siteCrawler.listArticlesPage(page, pageSize, siteId, keyword, taskArticleQuerySchema.shape.contentStatus.parse(contentStatus), z.enum(['all','raw','rewriting','done']).parse(rewriteStatus))
   }
 
   /** @returns one page of articles collected by a task. */
-  @Remote listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number): ArticlePage { return this.ctx.siteCrawler.listTaskArticlesPage(taskId, page, pageSize) }
+  @Remote listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number, query: TaskArticleQuery): ArticlePage {
+    return this.ctx.siteCrawler.listTaskArticlesPage(taskId, page, pageSize, taskArticleQuerySchema.parse(query))
+  }
 
   /** @returns all articles associated with one collection run, including legacy resource-linked records. */
   @Remote listRunArticles(runId: TaskRunId): readonly ArticleRecord[] { return this.ctx.siteCrawler.listRunArticles(runId) }
@@ -145,7 +199,9 @@ export class SiteCrawlerRemote extends TypertRemoteService {
   /** Clear every article collected by one task. */
   /** Remove persisted collection and synchronization records. */
   @Remote clearCollectedData(): Promise<void> { return this.ctx.siteCrawler.clearCollectedData() }
-  @Remote clearTaskArticles(taskId: TaskId): Promise<ArticleDeleteResult> { return this.ctx.siteCrawler.clearTaskArticles(taskId) }
+  @Remote clearTaskArticles(taskId: TaskId, deleteFiles: boolean): Promise<ArticleDeleteResult> {
+    return this.ctx.siteCrawler.clearTaskArticles(taskId, deleteFiles)
+  }
 
   /** Persist one article's rewrite state and output. */
   /** Start a model-backed rewrite for one collected article. */
@@ -189,6 +245,17 @@ export class SiteCrawlerRemote extends TypertRemoteService {
   }
 
   @Remote retryTaskImages(id: TaskId): Promise<void> { return this.ctx.siteCrawler.retryTaskImages(id) }
+  private get ftp() {
+    const service = this.ctx.get('siteCrawlerFtp')
+    if (!service) throw new Error('FTP 凭据服务尚未就绪')
+    return service
+  }
+  @Remote listFtpConnections(): Promise<FtpSummary[]> { return this.ftp.list() }
+  @Remote saveFtpConnection(connection: FtpConnection): Promise<FtpSummary> { return this.ftp.save(ftpConnectionSchema.parse(connection)) }
+  @Remote deleteFtpConnection(id: FtpId): Promise<void> { return this.ftp.remove(ftpIdSchema.parse(id)) }
+  @Remote testFtpConnection(connection: FtpConnection): Promise<void> { return this.ftp.test(ftpConnectionSchema.parse(connection)) }
+  @Remote browseFtpDirectory(id: FtpId, path: string[]): Promise<FtpEntry[]> { return this.ftp.browse(ftpIdSchema.parse(id), ftpPathSchema.parse(path)) }
+
   @Remote getSystemSettings(): CrawlerSystemSettings { return this.ctx.siteCrawler.getSystemSettings() }
   @Remote saveSystemSettings(settings: CrawlerSystemSettings): Promise<CrawlerSystemSettings> {
     return this.ctx.siteCrawler.saveSystemSettings(crawlerSystemSettingsSchema.parse(settings))

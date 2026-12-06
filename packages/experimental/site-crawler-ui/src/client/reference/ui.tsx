@@ -1,7 +1,12 @@
 // @ts-nocheck — preserved verbatim from the user-supplied Figma export.
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { CircleAlert, CircleCheck } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import * as Dropdown from '@radix-ui/react-select'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import filterBarCss from './FilterBar.module.css'
+import { QueryActions } from './QueryActions.tsx'
 import './select.css'
 
 export function cx(...c: (string | false | null | undefined)[]) {
@@ -43,18 +48,32 @@ export function Badge({ tone = 'gray', children, dot }: { tone?: Tone; children:
   )
 }
 
+/**
+ * @param props.success - whether the connection or directory request succeeded.
+ * @param props.message - localized result displayed beside the tested configuration.
+ * @returns an inline result with an icon and live announcement.
+ */
+export function ConnectionFeedback({ success, message }: { success: boolean; message: string }) {
+  const Icon = success ? CircleCheck : CircleAlert
+  return <div role={success ? 'status' : 'alert'} className="crawler-connection-feedback">
+    <Icon size={16} aria-hidden="true" /><span>{message}</span>
+  </div>
+}
+
 export function Button({
   children,
   variant = 'ghost',
   className,
   onClick,
   disabled,
+  title,
 }: {
   children: ReactNode
   variant?: 'primary' | 'ghost' | 'outline' | 'danger'
   className?: string
   onClick?: () => void
   disabled?: boolean
+  title?: string
 }) {
   const v = {
     primary: 'bg-brand text-white hover:bg-[#3d5ae8] shadow-[0_1px_0_rgba(0,0,0,0.04)]',
@@ -64,6 +83,7 @@ export function Button({
   }[variant]
   return (
     <button
+      title={title}
       onClick={onClick}
       disabled={disabled}
       className={cx('crawler-button inline-flex h-8 shrink-0 disabled:pointer-events-none disabled:opacity-45 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium transition-colors', v, className)}
@@ -100,12 +120,30 @@ export function Field({ label, children, hint, required }: { label: string; chil
   )
 }
 
-export function FilterBar({ children, actions }: { children: ReactNode; actions?: ReactNode }) {
-  return <div className="crawler-filter-bar flex flex-wrap items-end gap-3 rounded-xl border border-line bg-white p-4"><div className="flex min-w-0 flex-1 flex-wrap items-end gap-3">{children}</div>{actions && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}</div>
+/**
+ * @param props.children - editable query fields.
+ * @param props.actions - independent actions shown beside the form.
+ * @param props.t - query and reset labels.
+ * @param props.onQuery - apply the current query fields on submit.
+ * @param props.onReset - restore the default query fields and results.
+ * @returns a responsive query toolbar.
+ */
+export function FilterBar({ children, actions, t, onQuery, onReset }: PropsLocale<'siteCrawler'> & {
+  children: ReactNode; actions?: ReactNode; onQuery: () => void; onReset: () => void
+}) {
+  return <div className="crawler-filter-bar flex flex-wrap items-end gap-3 rounded-xl border border-line bg-white p-4">
+    <form className={filterBarCss.form} aria-label={t('query')} onSubmit={event => { event.preventDefault(); onQuery() }}>
+      {children}
+      <QueryActions t={t} onReset={onReset} />
+    </form>
+    {actions && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}
+  </div>
 }
 
-export function FilterField({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
-  return <div className={cx('min-w-0', className)}><div className="mb-1.5 text-[12px] font-medium text-[#4b4f56]">{label}</div>{children}</div>
+export function FilterField({ label, children, className, htmlFor }: { label: string; children: ReactNode; className?: string; htmlFor?: string }) {
+  return <div className={cx(filterBarCss.field, className)}><div className="mb-1.5 text-[12px] font-medium text-[#4b4f56]">
+    {htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label}
+  </div>{children}</div>
 }
 
 const inputCls =
@@ -118,51 +156,54 @@ export function Input({
   return <input {...controlled} id={id} type={type} step={step} disabled={disabled} placeholder={placeholder} className={cx(inputCls, mono && 'font-mono text-[12.5px]')} />
 }
 
-export function Textarea({ value, onChange, rows = 6, mono, placeholder }: { value: string; onChange?: (v: string) => void; rows?: number; mono?: boolean; placeholder?: string }) {
+export function Textarea({ value, onChange, rows = 6, mono, placeholder, maxLength }: { value: string; onChange?: (v: string) => void; rows?: number; mono?: boolean; placeholder?: string; maxLength?: number }) {
   return (
     <textarea
       value={value}
       rows={rows}
+      maxLength={maxLength}
       placeholder={placeholder}
       readOnly={!onChange}
-      onChange={onChange ? (e) => onChange(e.target.value) : undefined}
+      onChange={onChange ? e => onChange(e.target.value) : undefined}
       className={cx(inputCls, 'h-auto resize-none py-2 leading-relaxed', mono && 'font-mono text-[12.5px]')}
     />
   )
 }
 
-export function Select({ value, onChange, options, placeholder, disabled }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[]; placeholder?: string; disabled?: boolean }) {
+export function Select({ value, onChange, options, placeholder, disabled, id }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[]; placeholder?: string; disabled?: boolean; id?: string }) {
   const empty = '__site_crawler_empty__'
   return (
     <Dropdown.Root value={value || (options.some(option => !option.value) ? empty : '')} onValueChange={next => onChange(next === empty ? '' : next)} disabled={disabled || !options.length}>
-      <Dropdown.Trigger className={cx(inputCls, 'crawler-select-trigger')}>
+      <Dropdown.Trigger id={id} className={cx(inputCls, 'crawler-select-trigger')}>
         <span className="min-w-0 truncate"><Dropdown.Value placeholder={placeholder} /></span>
         <Dropdown.Icon className="shrink-0 text-mute">⌄</Dropdown.Icon>
       </Dropdown.Trigger>
       <Dropdown.Portal>
-      <Dropdown.Content position="popper" sideOffset={5} collisionPadding={12} className="crawler-select-menu">
-        <Dropdown.Viewport className="crawler-select-options">
-          {(placeholder && !options.some(option => !option.value) ? [{ value: '', label: placeholder }, ...options] : options).map(option => (
-            <Dropdown.Item key={option.value} value={option.value || empty} className="crawler-select-option">
-              <Dropdown.ItemText>{option.label}</Dropdown.ItemText>
-              <Dropdown.ItemIndicator aria-hidden>✓</Dropdown.ItemIndicator>
-            </Dropdown.Item>
-          ))}
-        </Dropdown.Viewport>
-      </Dropdown.Content>
+        <Dropdown.Content position="popper" sideOffset={5} collisionPadding={12} className="crawler-select-menu">
+          <Dropdown.Viewport className="crawler-select-options">
+            {(placeholder && !options.some(option => !option.value) ? [{ value: '', label: placeholder }, ...options] : options).map(option => (
+              <Dropdown.Item key={option.value} value={option.value || empty} className="crawler-select-option">
+                <Dropdown.ItemText>{option.label}</Dropdown.ItemText>
+                <Dropdown.ItemIndicator aria-hidden>✓</Dropdown.ItemIndicator>
+              </Dropdown.Item>
+            ))}
+          </Dropdown.Viewport>
+        </Dropdown.Content>
       </Dropdown.Portal>
     </Dropdown.Root>
   )
 }
 
-export function Modal({ open, onClose, title, children, footer, width = 520 }: { open: boolean; onClose: () => void; title: string; children: ReactNode; footer?: ReactNode; width?: number }) {
+export function Modal({ open, onClose, title, closeLabel, children, footer, width = 520 }: { open: boolean; onClose: () => void; title: string; closeLabel?: string; children: ReactNode; footer?: ReactNode; width?: number }) {
+  const dialog = useRef<HTMLDivElement>(null)
+  useModalLayer(dialog, open, onClose)
   if (!open) return null
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1f2329]/25 p-6 backdrop-blur-[1px]" onClick={onClose}>
-      <div className="crawler-dialog max-h-full w-full overflow-hidden rounded-2xl bg-white shadow-[0_20px_60px_rgba(0,0,0,0.18)]" style={{ maxWidth: width }} onClick={(e) => e.stopPropagation()}>
+      <div ref={dialog} role="dialog" aria-modal="true" aria-label={title} className="crawler-dialog max-h-full w-full overflow-hidden rounded-2xl bg-white shadow-[0_20px_60px_rgba(0,0,0,0.18)]" style={{ maxWidth: width }} onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
           <div className="text-[15px] font-semibold">{title}</div>
-          <button onClick={onClose} className="rounded-md p-1 text-mute hover:bg-[#f2f3f5]">
+          <button type="button" aria-label={closeLabel} onClick={onClose} className="rounded-md p-1 text-mute hover:bg-[#f2f3f5]">
             <svg className="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M18 6 6 18M6 6l12 12" /></svg>
           </button>
         </div>
@@ -219,7 +260,7 @@ export function Drawer({ open, onClose, title, children, footer, width = 760, fi
   if (!open) return null
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-[#1f2329]/20" onClick={onClose}>
-      <div className="crawler-dialog flex h-full w-full flex-col bg-white shadow-[-12px_0_40px_rgba(0,0,0,0.12)]" style={{ maxWidth: width }} onClick={(e) => e.stopPropagation()}>
+      <div className="crawler-dialog flex h-full w-full flex-col bg-white shadow-[-12px_0_40px_rgba(0,0,0,0.12)]" style={{ maxWidth: width }} onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-line px-6 py-4">
           <div className="text-[15px] font-semibold">{title}</div>
           <button onClick={onClose} className="rounded-md p-1 text-mute hover:bg-[#f2f3f5]">
@@ -236,7 +277,7 @@ export function Drawer({ open, onClose, title, children, footer, width = 760, fi
 export function Segmented<T extends string>({ value, onChange, options }: { value: T; onChange: (v: T) => void; options: { value: T; label: ReactNode }[] }) {
   return (
     <div className="inline-flex rounded-lg bg-[#f2f3f5] p-0.5 text-[12.5px]">
-      {options.map((o) => (
+      {options.map(o => (
         <button key={o.value} onClick={() => onChange(o.value)} className={cx('rounded-md px-3 py-1.5', o.value === value ? 'bg-white font-medium text-ink shadow-sm' : 'text-[#5b5f66] hover:text-ink')}>
           {o.label}
         </button>
@@ -254,7 +295,7 @@ export function Empty({ text, action }: { text: string; action?: ReactNode }) {
   )
 }
 
-export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChange, pageSizes = [10, 20, 50] }: { page: number; pageSize: number; total: number; onPageChange: (page: number) => void; onPageSizeChange?: (pageSize: number) => void; pageSizes?: readonly number[] }) {
+export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChange, pageSizes = [10, 20, 50], showTotal = true }: { page: number; pageSize: number; total: number; onPageChange: (page: number) => void; onPageSizeChange?: (pageSize: number) => void; pageSizes?: readonly number[]; showTotal?: boolean }) {
   const pages = Math.max(1, Math.ceil(total / pageSize))
   const [jump, setJump] = useState(String(page))
   useEffect(() => setJump(String(page)), [page])
@@ -265,12 +306,12 @@ export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChan
   }
   const candidates = [...new Set([1, pages, page - 2, page - 1, page, page + 1, page + 2])].filter(value => value >= 1 && value <= pages).sort((a, b) => a - b)
   return <div className="crawler-pagination text-mute">
-    <span className="crawler-pagination-total">共 {total} 条</span>
+    {showTotal && <span className="crawler-pagination-total">共 {total} 条</span>}
     {onPageSizeChange && <div className="crawler-pagination-size"><Select value={String(pageSize)} onChange={value => onPageSizeChange(Number(value))} options={pageSizes.map(size => ({ value: String(size), label: `${size} 条/页` }))} /></div>}
     <button disabled={page <= 1} onClick={() => onPageChange(page - 1)} className="flex size-8 items-center justify-center rounded-md border border-line bg-white text-ink hover:bg-[#f7f7f8] disabled:cursor-not-allowed disabled:opacity-40" aria-label="上一页"><svg className="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m15 18-6-6 6-6" /></svg></button>
     {candidates.map((value, index) => <span key={value} className="contents">{index > 0 && value - candidates[index - 1]! > 1 && <span className="px-0.5">•••</span>}<button onClick={() => onPageChange(value)} className={cx('flex size-8 items-center justify-center rounded-md border text-[12.5px] tabular-nums', value === page ? 'border-brand bg-brand text-white' : 'border-line bg-white text-ink hover:bg-[#f7f7f8]')}>{value}</button></span>)}
     <button disabled={page >= pages} onClick={() => onPageChange(page + 1)} className="flex size-8 items-center justify-center rounded-md border border-line bg-white text-ink hover:bg-[#f7f7f8] disabled:cursor-not-allowed disabled:opacity-40" aria-label="下一页"><svg className="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m9 18 6-6-6-6" /></svg></button>
-    <span className="ml-1">前往</span><input value={jump} inputMode="numeric" onChange={event => setJump(event.target.value.replace(/\D/g, ''))} onBlur={commitJump} onKeyDown={event => { if (event.key === 'Enter') commitJump() }} className="crawler-pagination-jump h-8 w-12 rounded-md border border-line bg-white px-1 text-center text-[12.5px] text-ink outline-none focus:border-brand" /><span>页</span>
+    <span className="ml-1">前往</span><input value={jump} inputMode="numeric" onChange={event => setJump(event.target.value.replace(/\D/g, ''))} onBlur={commitJump} onKeyDown={(event) => { if (event.key === 'Enter') commitJump() }} className="crawler-pagination-jump h-8 w-12 rounded-md border border-line bg-white px-1 text-center text-[12.5px] text-ink outline-none focus:border-brand" /><span>页</span>
   </div>
 }
 
@@ -299,7 +340,7 @@ export function Td({ children, className, title }: { children?: ReactNode; class
   const fullText = title || (plainText ? String(children) : '')
   return <td className={cx('px-4 py-3 align-middle text-[13px] text-ink', className)} title={plainText ? undefined : title}>
     {plainText ? <span className="crawler-cell-text"
-      onMouseEnter={event => {
+      onMouseEnter={(event) => {
         const element = event.currentTarget
         if (element.scrollWidth <= element.clientWidth) return
         const rect = element.getBoundingClientRect()

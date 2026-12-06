@@ -1,12 +1,14 @@
+import type { ManagementPage } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 /** Client contribution for the Host's source-reflected Remote methods. */
 import type { RewritePromptSettings } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { z, type ZodType } from 'zod'
 import { createTypertRemoteInfo } from '@deepseek-ai/dsh-typert-protocol/remote-info'
 import type { RemoteResult, TypertRemoteCodecSpec } from '@deepseek-ai/dsh-typert-protocol'
 import type {
-  DetailSourceTestRequest, DetailSourceTestResult, ListSourceTestRequest, ListSourceTestResult, PythonRuleRunRequest, PythonRuleRunResult, RuleId, RulePage, RuleRecord, RuleRevisionRecord, RuleTestRequest, RuleTestResult, SiteId, SiteRecord,
+  FtpId, FtpConnection, FtpEntry, FtpSummary, AiRuleRequest, AiRuleResult, DetailSourceTestRequest, DetailSourceTestResult, ListSourceTestRequest, ListSourceTestResult, PythonRuleRunRequest, PythonRuleRunResult, RuleId, RulePage, RuleRecord, RuleRevisionRecord, RuleTestRequest, RuleTestResult, SiteId, SiteRecord,
   CrawlerSystemSettings, CrawlerOverview, LocalQueryResult, ArticleId, ArticleSyncStatus, ArticlePage, ArticleDeleteResult, ResourceId, ResourcePage, TaskId, TaskRecord, TaskRunId, ResourceRecord, ArticleRecord,
   SyncTargetId, SyncTargetRecord, SyncTargetSummary, FieldMappingId, FieldMappingRecord, MysqlCategory, MysqlColumn, SyncResult, SyncRunRecord, SyncTaskId, SyncTaskRecord, SyncLogPage, TaskRunRecord,
+  TaskArticleQuery,
 } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 
 export interface SiteCrawlerSnapshot {
@@ -25,17 +27,24 @@ export interface SiteCrawlerSnapshot {
 
 export interface SiteCrawlerRemoteClient {
   retryTaskImages(id: TaskId): Promise<RemoteResult<void>>
+  listFtpConnections(): Promise<RemoteResult<FtpSummary[]>>
+  saveFtpConnection(connection: FtpConnection): Promise<RemoteResult<FtpSummary>>
+  deleteFtpConnection(id: FtpId): Promise<RemoteResult<void>>
+  testFtpConnection(connection: FtpConnection): Promise<RemoteResult<void>>
+  browseFtpDirectory(id: FtpId, path: string[]): Promise<RemoteResult<FtpEntry[]>>
   getSystemSettings(): Promise<RemoteResult<CrawlerSystemSettings>>
   saveSystemSettings(settings: CrawlerSystemSettings): Promise<RemoteResult<CrawlerSystemSettings>>
   getOverview(timeZone: string): Promise<RemoteResult<CrawlerOverview>>
   queryLocalData(sql: string): Promise<RemoteResult<LocalQueryResult>>
   readRewritePrompts(): Promise<RemoteResult<RewritePromptSettings>>
   saveRewritePrompts(settings: RewritePromptSettings): Promise<RemoteResult<RewritePromptSettings>>
+  pageSnapshot(page: string): Promise<RemoteResult<SiteCrawlerSnapshot>>
   snapshot(): Promise<RemoteResult<SiteCrawlerSnapshot>>
   saveSite(site: SiteRecord, expectedRevision: number | null): Promise<RemoteResult<SiteRecord>>
   deleteSite(id: SiteId, expectedRevision: number): Promise<RemoteResult<void>>
   saveRule(rule: RuleRecord, expectedRevision: number | null): Promise<RemoteResult<RuleRecord>>
   saveRuleConfiguration(rule: RuleRecord, configuration: RuleRevisionRecord): Promise<RemoteResult<RuleRecord>>
+  listManagementPage(kind: string, page: number, pageSize: number, siteId: string, keyword: string, status: string): Promise<RemoteResult<ManagementPage>>
   listRulesPage(page: number, pageSize: number, siteId: SiteId | null): Promise<RemoteResult<RulePage>>
   saveRuleRevision(revision: RuleRevisionRecord): Promise<RemoteResult<RuleRevisionRecord>>
   deleteRule(id: RuleId, expectedRevision: number): Promise<RemoteResult<void>>
@@ -44,18 +53,19 @@ export interface SiteCrawlerRemoteClient {
   testRule(request: RuleTestRequest): Promise<RemoteResult<RuleTestResult>>
   testListSource(request: ListSourceTestRequest): Promise<RemoteResult<ListSourceTestResult>>
   testDetailSource(request: DetailSourceTestRequest): Promise<RemoteResult<DetailSourceTestResult>>
+  buildAiRule(request: AiRuleRequest): Promise<RemoteResult<AiRuleResult>>
   runPythonRule(request: PythonRuleRunRequest): Promise<RemoteResult<PythonRuleRunResult>>
   startTask(id: TaskId, expectedRevision: number): Promise<RemoteResult<TaskRecord>>
   pauseTask(id: TaskId, expectedRevision: number): Promise<RemoteResult<TaskRecord>>
   cancelTask(id: TaskId, expectedRevision: number): Promise<RemoteResult<TaskRecord>>
   articlesFor(siteId: SiteId): Promise<RemoteResult<readonly ArticleRecord[]>>
-  listArticlesPage(page: number, pageSize: number, siteId: SiteId | null, keyword: string): Promise<RemoteResult<ArticlePage>>
-  listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number): Promise<RemoteResult<ArticlePage>>
+  listArticlesPage(page: number, pageSize: number, siteId: SiteId | null, keyword: string, contentStatus: TaskArticleQuery['contentStatus'], rewriteStatus: string): Promise<RemoteResult<ArticlePage>>
+  listTaskArticlesPage(taskId: TaskId, page: number, pageSize: number, query: TaskArticleQuery): Promise<RemoteResult<ArticlePage>>
   listRunArticles(runId: TaskRunId): Promise<RemoteResult<readonly ArticleRecord[]>>
   deleteArticles(ids: readonly ArticleId[]): Promise<RemoteResult<number>>
   deleteArticlesWithImages(ids: readonly ArticleId[]): Promise<RemoteResult<ArticleDeleteResult>>
   clearCollectedData(): Promise<RemoteResult<void>>
-  clearTaskArticles(taskId: TaskId): Promise<RemoteResult<ArticleDeleteResult>>
+  clearTaskArticles(taskId: TaskId, deleteFiles: boolean): Promise<RemoteResult<ArticleDeleteResult>>
   rewriteArticle(id: ArticleId, promptId: string, contentType: 'software' | 'game'): Promise<RemoteResult<ArticleRecord>>
   readResourceImage(id: ResourceId): Promise<RemoteResult<string>>
   openResourceDirectory(id: ResourceId): Promise<RemoteResult<void>>
@@ -86,6 +96,12 @@ function codec(symbol: string, schema: ZodType = z.json()): TypertRemoteCodecSpe
 
 const record = codec('@deepseek-ai/dsh-experimental-site-crawler-contract#json')
 const string = codec('@deepseek-ai/dsh-experimental-site-crawler-contract#id', z.string())
+const boolean = codec('@deepseek-ai/dsh-experimental-site-crawler-contract#boolean', z.boolean())
+const taskArticleQuery = codec('@deepseek-ai/dsh-experimental-site-crawler-contract#TaskArticleQuery', z.object({
+  keyword: z.string(),
+  contentStatus: z.enum(['all', 'collected', 'failed', 'filtered']),
+  imageStatus: z.enum(['all', 'failed', 'pending', 'done', 'none']),
+}))
 const number = codec('@deepseek-ai/dsh-experimental-site-crawler-contract#revision', z.number().int().nonnegative())
 const nullableNumber = codec('@deepseek-ai/dsh-experimental-site-crawler-contract#expectedRevision', z.number().int().nonnegative().nullable())
 const voidResult = codec('@deepseek-ai/dsh-experimental-site-crawler-contract#void', z.void())
@@ -101,7 +117,13 @@ export const siteCrawlerRemote = createTypertRemoteInfo({
   package: '@deepseek-ai/dsh-experimental-site-crawler-remote',
   methods: {
     'siteCrawler/snapshot': unary([]),
+    'siteCrawler/pageSnapshot': unary([parameter('page', string)]),
     'siteCrawler/retryTaskImages': unary([parameter('id', string)], voidResult),
+    'siteCrawler/listFtpConnections': unary([]),
+    'siteCrawler/saveFtpConnection': unary([parameter('connection', record)]),
+    'siteCrawler/deleteFtpConnection': unary([parameter('id', string)], voidResult),
+    'siteCrawler/testFtpConnection': unary([parameter('connection', record)], voidResult),
+    'siteCrawler/browseFtpDirectory': unary([parameter('id', string), parameter('path', record)]),
     'siteCrawler/getSystemSettings': unary([]),
     'siteCrawler/saveSystemSettings': unary([parameter('settings', record)]),
     'siteCrawler/getOverview': unary([parameter('timeZone', string)]),
@@ -112,6 +134,7 @@ export const siteCrawlerRemote = createTypertRemoteInfo({
     'siteCrawler/deleteSite': unary([parameter('id', string), parameter('expectedRevision', number)], voidResult),
     'siteCrawler/saveRule': unary([parameter('rule', record), parameter('expectedRevision', nullableNumber)]),
     'siteCrawler/saveRuleConfiguration': unary([parameter('rule', record), parameter('configuration', record)]),
+    'siteCrawler/listManagementPage': unary([parameter('kind', string), parameter('page', number), parameter('pageSize', number), parameter('siteId', string), parameter('keyword', string), parameter('status', string)]),
     'siteCrawler/listRulesPage': unary([parameter('page', number), parameter('pageSize', number), parameter('siteId', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#nullableId', z.string().nullable()))]),
     'siteCrawler/saveRuleRevision': unary([parameter('revision', record)]),
     'siteCrawler/deleteRule': unary([parameter('id', string), parameter('expectedRevision', number)], voidResult),
@@ -120,18 +143,19 @@ export const siteCrawlerRemote = createTypertRemoteInfo({
     'siteCrawler/testRule': unary([parameter('request', record)]),
     'siteCrawler/testListSource': unary([parameter('request', record)]),
     'siteCrawler/testDetailSource': unary([parameter('request', record)]),
+    'siteCrawler/buildAiRule': unary([parameter('request', record)]),
     'siteCrawler/runPythonRule': unary([parameter('request', record)]),
     'siteCrawler/startTask': unary([parameter('id', string), parameter('expectedRevision', number)]),
     'siteCrawler/pauseTask': unary([parameter('id', string), parameter('expectedRevision', number)]),
     'siteCrawler/cancelTask': unary([parameter('id', string), parameter('expectedRevision', number)]),
     'siteCrawler/articlesFor': unary([parameter('siteId', string)]),
-    'siteCrawler/listArticlesPage': unary([parameter('page', number), parameter('pageSize', number), parameter('siteId', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#nullableId', z.string().nullable())), parameter('keyword', string)]),
-    'siteCrawler/listTaskArticlesPage': unary([parameter('taskId', string), parameter('page', number), parameter('pageSize', number)]),
+    'siteCrawler/listArticlesPage': unary([parameter('page', number), parameter('pageSize', number), parameter('siteId', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#nullableId', z.string().nullable())), parameter('keyword', string), parameter('contentStatus', string), parameter('rewriteStatus', string)]),
+    'siteCrawler/listTaskArticlesPage': unary([parameter('taskId', string), parameter('page', number), parameter('pageSize', number), parameter('query', taskArticleQuery)]),
     'siteCrawler/listRunArticles': unary([parameter('runId', string)]),
     'siteCrawler/deleteArticles': unary([parameter('ids', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#articleIds', z.array(z.string())))]),
     'siteCrawler/deleteArticlesWithImages': unary([parameter('ids', codec('@deepseek-ai/dsh-experimental-site-crawler-contract#articleIdsWithImages', z.array(z.string())))]),
     'siteCrawler/clearCollectedData': unary([], voidResult),
-    'siteCrawler/clearTaskArticles': unary([parameter('taskId', string)]),
+    'siteCrawler/clearTaskArticles': unary([parameter('taskId', string), parameter('deleteFiles', boolean)]),
     'siteCrawler/rewriteArticle': unary([parameter('id', string), parameter('promptId', string), parameter('contentType', string)]),
     'siteCrawler/readResourceImage': unary([parameter('id', string)], string),
     'siteCrawler/openResourceDirectory': unary([parameter('id', string)], voidResult),

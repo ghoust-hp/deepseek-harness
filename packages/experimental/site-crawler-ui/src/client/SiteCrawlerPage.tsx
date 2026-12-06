@@ -135,12 +135,12 @@ function FormShell({ children, t, submit }: { readonly children: ReactNode; read
 
 function SiteForm({ crawler, t, done }: { readonly crawler: SiteCrawlerRemoteClient; readonly t: T; readonly done: () => Promise<void> }) {
   const [message, setMessage] = useState<string | null>(null)
-  return <FormShell t={t} submit={async event => {
+  return <FormShell t={t} submit={async (event) => {
     event.preventDefault(); const data = new FormData(event.currentTarget); const raw = String(data.get('baseUrl') ?? '')
     let url: URL; try { url = new URL(raw) } catch { setMessage(t('invalidUrl')); return }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') { setMessage(t('invalidUrl')); return }
     const allowedHosts = String(data.get('allowedHosts') ?? '').split(/[\s,]+/).map(host => host.trim().toLowerCase()).filter(Boolean)
-    if (allowedHosts.some(host => { try { return new URL(`https://${host}`).hostname !== host } catch { return true } })) { setMessage(t('invalidHosts')); return }
+    if (allowedHosts.some((host) => { try { return new URL(`https://${host}`).hostname !== host } catch { return true } })) { setMessage(t('invalidHosts')); return }
     const now = new Date().toISOString(); const site: SiteRecord = { id: SiteId(crypto.randomUUID()), revision: 0, name: String(data.get('name') ?? ''), baseUrl: url.href, allowedHosts, notes: String(data.get('notes') ?? ''), enabled: true, createdAt: now, updatedAt: now }
     const result = await crawler.saveSite(site, null); if (!result.ok) { setMessage(result.error.message); return } await done()
   }}><label>{t('name')}<input name="name" required /></label><label>{t('baseUrl')}<input name="baseUrl" type="url" required /></label><label className={css.wide}>{t('allowedHosts')}<input name="allowedHosts" placeholder={t('allowedHostsHint')} /></label><label>{t('notes')}<textarea name="notes" /></label>{message && <p className={css.formError}>{message}</p>}</FormShell>
@@ -148,7 +148,7 @@ function SiteForm({ crawler, t, done }: { readonly crawler: SiteCrawlerRemoteCli
 
 function RuleForm({ crawler, sites, t, done }: { readonly crawler: SiteCrawlerRemoteClient; readonly sites: readonly SiteRecord[]; readonly t: T; readonly done: () => Promise<void> }) {
   const [message, setMessage] = useState<string | null>(null)
-  return <FormShell t={t} submit={async event => {
+  return <FormShell t={t} submit={async (event) => {
     event.preventDefault(); const data = new FormData(event.currentTarget); let parsed: unknown
     try { parsed = JSON.parse(String(data.get('json') ?? '')) } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)); return }
     const checked = crawlRuleSchema.safeParse(parsed); if (!checked.success) { setMessage(checked.error.message); return }
@@ -163,9 +163,9 @@ function RuleForm({ crawler, sites, t, done }: { readonly crawler: SiteCrawlerRe
 }
 
 function TaskForm({ crawler, snapshot, t, done }: { readonly crawler: SiteCrawlerRemoteClient; readonly snapshot: SiteCrawlerSnapshot; readonly t: T; readonly done: () => Promise<void> }) {
-  const activeRules = snapshot.rules.flatMap(rule => { const revision = snapshot.ruleRevisions.find(item => item.id === rule.activeRevisionId); return revision ? [{ rule, revision }] : [] })
+  const activeRules = snapshot.rules.flatMap((rule) => { const revision = snapshot.ruleRevisions.find(item => item.id === rule.activeRevisionId); return revision ? [{ rule, revision }] : [] })
   const [message, setMessage] = useState<string | null>(null)
-  return <FormShell t={t} submit={async event => {
+  return <FormShell t={t} submit={async (event) => {
     event.preventDefault(); const data = new FormData(event.currentTarget); const revision = activeRules.find(item => item.revision.id === data.get('revisionId'))
     if (!revision) { setMessage(t('emptyRules')); return }
     const now = new Date().toISOString(); const task: TaskRecord = { id: TaskId(crypto.randomUUID()), siteId: revision.rule.siteId, listRuleId: revision.rule.id, detailRuleId: revision.rule.id, revision: 0, name: String(data.get('name') ?? ''), startPage: Number(data.get('startPage')), endPage: Number(data.get('endPage')), storageRoot: '', status: 'queued', collected: 0, total: 0, skipped: 0, createdAt: now, updatedAt: now }

@@ -35,6 +35,9 @@
   "dependencies": {
     "@deepseek-ai/dsh-native-command": "workspace:*",
     "@deepseek-ai/dsh-experimental-site-crawler-contract": "workspace:*",
+    "@deepseek-ai/dsh-credentials": "workspace:*",
+    "basic-ftp": "6.2.6",
+    "cheerio": "1.0.0",
     "mysql2": "^3.24.6",
     "zod": "4.4.3",
     "@deepseek-ai/schemastery": "workspace:~"

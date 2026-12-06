@@ -4,7 +4,9 @@ import { isIP } from 'node:net'
 import { resolve, sep } from 'node:path'
 
 export interface UrlPolicy {
-  readonly allowedHosts: readonly string[]
+  readonly allowedHosts?: readonly string[]
+  /** Provider-controlled DNS zones used for rotating CDN edge names. */
+  readonly cdnDomains?: readonly string[]
   readonly resolveAddresses?: (hostname: string) => Promise<readonly string[]>
 }
 
@@ -46,7 +48,9 @@ export async function assertSafeUrl(raw: string, policy: UrlPolicy): Promise<URL
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new UrlPolicyError('unsupported-protocol', 'Only HTTP and HTTPS targets are supported')
   if (url.username || url.password) throw new UrlPolicyError('credentials-forbidden', 'Credentials must not be embedded in target URLs')
-  if (!policy.allowedHosts.some((host) => url.hostname.toLowerCase() === host.toLowerCase())) {
+  const hostname = url.hostname.toLowerCase()
+  if (policy.allowedHosts && !policy.allowedHosts.some(host => hostname === host.toLowerCase()) &&
+    !policy.cdnDomains?.some(domain => hostname.endsWith(`.${domain}`))) {
     throw new UrlPolicyError('host-not-allowed', `Host ${url.hostname} is not configured for this site`)
   }
   const addresses = isIP(url.hostname) ? [url.hostname] : await (policy.resolveAddresses ?? defaultResolver)(url.hostname)

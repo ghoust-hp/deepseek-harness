@@ -74,7 +74,7 @@ export function PanelIcon({ size = 18, active = false }: { readonly size?: numbe
     </svg>
     {open && entry != null && createPortal(
       <div id={menuId} className={css.submenu!} aria-label="站点采集">
-        {ITEMS.map(item => {
+        {ITEMS.map((item) => {
           const Icon = item.icon
           return <button
             key={item.id}

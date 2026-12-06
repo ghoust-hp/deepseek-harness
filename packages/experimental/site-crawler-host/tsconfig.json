@@ -6,6 +6,7 @@
   "references": [
     { "path": "../../../vendor/cordis" },
     { "path": "../../llm/llm" },
+    { "path": "../../credentials/credentials" },
     { "path": "../../util/native-command" },
     { "path": "../../sandbox/sandbox" },
     { "path": "../../subprocess/subprocess" },

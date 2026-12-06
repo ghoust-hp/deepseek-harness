@@ -1,0 +1,19 @@
+.form {
+  display: flex;
+  flex: 1 1 18rem;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  min-inline-size: 0;
+}
+
+.field {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+@media (pointer: coarse) {
+  .form input {
+    font-size: 16px;
+  }
+}

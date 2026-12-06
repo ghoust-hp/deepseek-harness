@@ -21,6 +21,7 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
+    "@deepseek-ai/dsh-client-connection": "workspace:*",
     "@deepseek-ai/dsh-typert-generator": "workspace:*",
     "@deepseek-ai/dsh-typert-protocol": "workspace:*",
     "tsdown": "^0.22.2"

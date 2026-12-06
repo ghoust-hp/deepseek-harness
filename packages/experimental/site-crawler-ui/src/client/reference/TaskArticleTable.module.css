@@ -1,0 +1,40 @@
+.scroll {
+  max-block-size: 32.5rem;
+  overflow-y: auto;
+}
+
+.scroll .table {
+  width: 100%;
+  table-layout: fixed;
+}
+
+.headers {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.table .headers th {
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-secondary);
+}
+
+.table td {
+  color: var(--dsw-alias-label-primary);
+}
+
+.appName { width: 164px; }
+.thumbnail { width: 84px; }
+.packageName { width: 182px; }
+.seoTitle { width: 204px; }
+.version { width: 90px; }
+.size { width: 86px; }
+.gallery { width: 245px; }
+.content { width: 192px; }
+.collectedAt { width: 148px; }
+
+@media (hover: hover) {
+  .table tbody tr:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}

@@ -1,6 +1,7 @@
 // @ts-nocheck — preserved verbatim from the user-supplied Figma export.
-import { useRef, useState } from 'react'
-import { Plus, Search, Pencil, Trash2, ImagePlus, ExternalLink, X, ZoomIn } from 'lucide-react'
+import { useId, useRef, useState } from 'react'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import { Plus, Pencil, Trash2, ImagePlus, ExternalLink, X, ZoomIn } from 'lucide-react'
 import { DestructiveDialog, Card, Button, Field, FilterBar, FilterField, Input, Textarea, Modal, Th, Td, Empty, cx } from '../ui.tsx'
 import { useStore, uid, now, WM_LABEL, IMG, type Site, type WmPos } from '../store.tsx'
 
@@ -14,14 +15,16 @@ export const wmPosClass = posCls
 
 const blank = (): Site => ({ id: '', revision: 0, name: '', url: '', note: '', enabled: true, wmPos: 'br', createdAt: '', updatedAt: '' })
 
-export default function Sites() {
+export default function Sites({ t }: PropsLocale<'siteCrawler'>) {
   const { sites, rules, tasks, toastMsg, saveSite, deleteSite, loading, loadError, refresh } = useStore()
   const [kw, setKw] = useState('')
+  const [query, setQuery] = useState('')
+  const keywordId = useId()
   const [edit, setEdit] = useState<Site | null>(null)
   const [del, setDel] = useState<Site | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
-  const list = sites.filter((s) => (s.name + s.url + s.note).toLowerCase().includes(kw.toLowerCase()))
+  const list = sites.filter(s => (s.name + s.url + s.note).toLowerCase().includes(query.toLowerCase()))
 
   const pickFile = (f?: File) => {
     if (!f || !edit) return
@@ -41,11 +44,11 @@ export default function Sites() {
 
   return (
     <div className="space-y-4">
-      <FilterBar actions={<Button variant="primary" onClick={() => setEdit(blank())}><Plus className="size-3.5" /> 新增站点</Button>}>
-        <FilterField label="关键词" className="w-80"><div className="flex h-9 items-center gap-2 rounded-lg border border-line bg-white px-3">
-          <Search className="size-3.5 text-mute" />
-          <input value={kw} onChange={(e) => setKw(e.target.value)} placeholder="名称、网址或备注" className="flex-1 text-[13px] outline-none placeholder:text-[#b0b4ba]" />
-        </div></FilterField>
+      <FilterBar t={t} onQuery={() => setQuery(kw.trim())} onReset={() => { setKw(''); setQuery('') }}
+        actions={<Button variant="primary" onClick={() => setEdit(blank())}><Plus className="size-3.5" /> 新增站点</Button>}>
+        <FilterField label={t('keyword')} htmlFor={keywordId} className="w-80 max-w-full">
+          <Input id={keywordId} value={kw} onChange={setKw} placeholder={t('siteQueryPlaceholder')} />
+        </FilterField>
       </FilterBar>
 
       {loadError && <div role="alert" className="flex items-center justify-between rounded-lg border border-[#f2b85c] bg-[#fff4e0] px-4 py-2.5 text-[13px] text-[#b36b00]"><span>站点数据加载失败：{loadError}</span><Button variant="outline" onClick={() => { void refresh() }}>重试</Button></div>}
@@ -57,7 +60,7 @@ export default function Sites() {
           </thead>
           <tbody className="divide-y divide-line">
             {list.map((s) => {
-              const rc = rules.filter((r) => r.siteId === s.id).length
+              const rc = rules.filter(r => r.siteId === s.id).length
               return (
                 <tr key={s.id} className="hover:bg-[#fafbfc]">
                   <Td>
@@ -87,7 +90,7 @@ export default function Sites() {
             })}
           </tbody>
         </table></div>
-        {!list.length && <Empty text={loading ? '正在加载站点' : kw ? '没有匹配的站点' : '还没有站点'} action={!loading && !kw && <Button variant="primary" onClick={() => setEdit(blank())}><Plus className="size-3.5" /> 新增站点</Button>} />}
+        {!list.length && <Empty text={loading ? '正在加载站点' : query ? '没有匹配的站点' : '还没有站点'} action={!loading && !query && <Button variant="primary" onClick={() => setEdit(blank())}><Plus className="size-3.5" /> 新增站点</Button>} />}
       </Card>
 
       <Modal
@@ -100,13 +103,13 @@ export default function Sites() {
         {edit && (
           <div className="grid gap-6" style={{ gridTemplateColumns: 'minmax(0, 1fr) 280px' }}>
             <div className="grid grid-cols-2 content-start gap-4">
-              <Field label="站点名称" required><Input value={edit.name} onChange={(v) => setEdit({ ...edit, name: v })} placeholder="例如：APKPure" /></Field>
+              <Field label="站点名称" required><Input value={edit.name} onChange={v => setEdit({ ...edit, name: v })} placeholder="例如：APKPure" /></Field>
               <Field label="网址" required hint={edit.url && !/^https?:\/\/\S+$/.test(edit.url) ? <span className="text-[#c93a32]">请输入以 http:// 或 https:// 开头的网址</span> : undefined}>
-                <Input value={edit.url} onChange={(v) => setEdit({ ...edit, url: v })} placeholder="https://" mono />
+                <Input value={edit.url} onChange={v => setEdit({ ...edit, url: v })} placeholder="https://" mono />
               </Field>
-              <div className="col-span-2"><Field label="备注"><Textarea rows={2} value={edit.note} onChange={(v) => setEdit({ ...edit, note: v })} placeholder="可选，如站点特点、采集注意事项" /></Field></div>
+              <div className="col-span-2"><Field label="备注"><Textarea rows={2} value={edit.note} onChange={v => setEdit({ ...edit, note: v })} placeholder="可选，如站点特点、采集注意事项" /></Field></div>
               <div className="col-span-2"><Field label="水印图" hint="PNG / SVG 透明背景，采集图片时叠加">
-                <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => pickFile(e.target.files?.[0])} />
+                <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={e => pickFile(e.target.files?.[0])} />
                 {edit.watermark ? (
                   <div className="flex items-center gap-3 rounded-lg border border-line p-2">
                     <button type="button" title="点击放大预览" onClick={() => setPreview(edit.watermark!)} className="group relative h-12 w-28 shrink-0 overflow-hidden rounded bg-[repeating-conic-gradient(#f0f1f3_0_25%,#fff_0_50%)] bg-[length:10px_10px]">
@@ -127,7 +130,7 @@ export default function Sites() {
             <div>
               <div className="mb-1.5 text-[12px] font-medium text-[#4b4f56]">水印位置</div>
               <div className="grid grid-cols-3 gap-1.5">
-                {POS.map((p) => (
+                {POS.map(p => (
                   <button key={p} type="button" onClick={() => setEdit({ ...edit, wmPos: p })} className={cx('h-9 rounded-lg border text-[12px]', edit.wmPos === p ? 'border-brand bg-[#eef1ff] font-medium text-brand' : 'border-line text-[#5b5f66] hover:bg-[#f7f7f8]')}>
                     {WM_LABEL[p]}
                   </button>
@@ -147,14 +150,14 @@ export default function Sites() {
       {preview && (
         <div role="dialog" aria-modal="true" aria-label="图片预览" className="fixed inset-0 flex items-center justify-center bg-[#0f1115]/90 p-6" style={{ zIndex: 70 }} onClick={() => setPreview(null)}>
           <button type="button" aria-label="关闭图片预览" onClick={() => setPreview(null)} className="absolute top-5 right-6 flex size-8 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"><X className="size-5" /></button>
-          <img src={preview} className="max-h-full max-w-full rounded-lg object-contain shadow-[0_20px_60px_rgba(0,0,0,0.18)]" onClick={(event) => event.stopPropagation()} />
+          <img src={preview} className="max-h-full max-w-full rounded-lg object-contain shadow-[0_20px_60px_rgba(0,0,0,0.18)]" onClick={event => event.stopPropagation()} />
         </div>
       )}
 
       <DestructiveDialog open={!!del} onClose={() => setDel(null)} title="删除站点" onConfirm={async () => { if (!del || !await deleteSite(del)) return; setDel(null); toastMsg('站点已删除') }}>
         <p>
           确定删除站点 <b>{del?.name}</b> 吗？
-          {del && tasks.some((t) => t.siteId === del.id) && <span className="mt-2 block text-[12.5px] text-[#b36b00]">该站点有关联的采集任务，删除后这些任务将无法继续执行。</span>}
+          {del && tasks.some(t => t.siteId === del.id) && <span className="mt-2 block text-[12.5px] text-[#b36b00]">该站点有关联的采集任务，删除后这些任务将无法继续执行。</span>}
         </p>
       </DestructiveDialog>
     </div>
@@ -165,7 +168,7 @@ function PosMini({ pos, dim }: { pos: WmPos; dim?: boolean }) {
   return (
     <span className={cx('inline-flex items-center gap-2 text-[12.5px]', dim ? 'text-mute' : 'text-[#4b4f56]')}>
       <span className="grid size-5 grid-cols-3 gap-px rounded-[3px] border border-line p-[2px]">
-        {POS.map((p) => <span key={p} className={cx('rounded-[1px]', p === pos ? (dim ? 'bg-[#c0c4ca]' : 'bg-brand') : 'bg-[#eef0f3]')} />)}
+        {POS.map(p => <span key={p} className={cx('rounded-[1px]', p === pos ? (dim ? 'bg-[#c0c4ca]' : 'bg-brand') : 'bg-[#eef0f3]')} />)}
       </span>
       {WM_LABEL[pos]}
     </span>

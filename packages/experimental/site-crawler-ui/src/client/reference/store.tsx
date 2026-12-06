@@ -1,6 +1,7 @@
 // @ts-nocheck — preserved verbatim from the user-supplied Figma export.
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ResourceId, ArticleId, FieldMappingId, RuleId, RuleRevisionId, SiteId, SyncTargetId, SyncTaskId, TaskId, TaskRunId, SITE_CRAWLER_CONTRACT_VERSION, type CrawlerSystemSettings, type ArticleRecord, type FieldMappingRecord, type MysqlCategory, type MysqlColumn, type ResourceRecord, type RuleRecord, type RuleRevisionRecord, type SiteRecord, type SyncLogPage, type SyncRunRecord, type SyncTargetRecord, type SyncTargetSummary, type SyncTaskRecord, type TaskRecord, type TaskRunRecord } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
+import { useCrawlerPage } from '../navigation.ts'
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { ResourceId, ArticleId, FieldMappingId, RuleId, RuleRevisionId, SiteId, SyncTargetId, SyncTaskId, TaskId, TaskRunId, SITE_CRAWLER_CONTRACT_VERSION, type AiExtraction, type AiRuleRequest, type PythonRuleRunRequest, type CrawlerSystemSettings, type ArticleRecord, type FieldMappingRecord, type MysqlCategory, type MysqlColumn, type ResourceRecord, type RuleRecord, type RuleRevisionRecord, type SiteRecord, type SyncLogPage, type SyncRunRecord, type SyncTargetRecord, type SyncTargetSummary, type SyncTaskRecord, type TaskRecord, type TaskRunRecord, type TaskArticleQuery } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { formatFileSize } from '../format-file-size.ts'
 import type { SiteCrawlerRemoteClient } from '../remote.ts'
 
@@ -13,31 +14,34 @@ export type Site = { id: string; revision: number; name: string; url: string; no
 
 export type DetailField = { key: string; label: string; selector: string; multiple: boolean }
 export type ListSource = {
-  type: 'api' | 'click'
+  type: 'api' | 'address' | 'click'
   url: string
   titleRule: string
   detailUrlRule: string
+  firstPageUrl?: string
+  nextPageSelector?: string
 }
 export type ListRule = {
   id: string; siteId: string; type: 'list'; name: string
   source: ListSource
-  tested: boolean; updatedAt: string; code?: string
+  tested: boolean; updatedAt: string; code?: string; extraction?: AiExtraction; manualPython?: boolean
 }
 export type DetailRule = {
-  id: string; siteId: string; type: 'detail'; name: string; sampleUrl: string; contentType?: 'software' | 'game'; fields: DetailField[]; tested: boolean; updatedAt: string; code?: string
+  id: string; siteId: string; type: 'detail'; name: string; sampleUrl: string; contentType?: 'software' | 'game'; fields: DetailField[]; tested: boolean; updatedAt: string; code?: string; extraction?: AiExtraction; manualPython?: boolean
 }
 export type Rule = ListRule | DetailRule
 
 export type TaskStatus = Exclude<TaskRecord['status'], 'queued' | 'completed' | 'interrupted'> | 'pending' | 'done'
 export type Task = {
   id: string; revision: number; name: string; siteId: string; startPage: number; endPage: number; watermark: boolean
+  maxSizeMb?: number | null; matchYyb?: boolean; skipped?: number
   storageRoot: string
   listRuleId: string; detailRuleId: string; status: TaskStatus; collected: number; total: number; retries: number
   error?: string; createdAt: string
 }
 
-export type Resource = { id: string; siteId: string; taskId?: string; kind: 'image' | 'apk' | 'json'; name: string; size: string; path: string; url?: string; detailUrl?: string; watermarked: boolean; time: string }
-export type Article = { id: string; taskId?: string; images?: ArticleRecord['images']; siteId: string; runId?: string; title: string; version: string; sourceUrl: string; fields: Readonly<Record<string, string | readonly string[]>>; rewritten?: string; status: 'raw' | 'rewriting' | 'done'; score?: number; promptVersion?: string; time: string }
+export type Resource = { id: string; siteId: string; taskId?: string; runId?: string; kind: 'image' | 'apk' | 'json'; name: string; size: string; path: string; url?: string; detailUrl?: string; watermarked: boolean; time: string }
+export type Article = { id: string; taskId?: string; images?: ArticleRecord['images']; collectionStatus?: ArticleRecord['collectionStatus']; collectionError?: string; filterReason?: string | undefined; downloadStatus?: ArticleRecord['downloadStatus']; siteId: string; runId?: string; title: string; version: string; sourceUrl: string; fields: Readonly<Record<string, string | readonly string[]>>; rewritten?: string; status: 'raw' | 'rewriting' | 'done'; score?: number; promptVersion?: string; time: string }
 export type PromptVersion = { id: string; name: string; content: string; note: string; createdAt: string }
 export type Proxy = { id: string; protocol: 'HTTP' | 'HTTPS' | 'SOCKS5'; host: string; port: string; user: string; enabled: boolean; status: 'ok' | 'fail' | 'unknown' | 'testing'; latency?: number }
 
@@ -63,8 +67,8 @@ export const IMG = [
 ]
 
 export const FIXED_DETAIL_FIELD_META = [
-  ['title', 'SEO 标题'], ['seokeyword', 'SEO 关键字'], ['apptitle', '软件标题'], ['thumb', '缩略图地址'],
-  ['keywords', '关键词'], ['contenturl', '原始地址'], ['apkname', '软件名称'], ['apkpgname', '包名'],
+  ['title', 'SEO 标题'], ['seokeyword', 'SEO 关键字'], ['apptitle', 'APP名称'], ['thumb', '缩略图地址'],
+  ['keywords', '关键词'], ['apkname', '软件名'], ['apkpgname', '包名'],
   ['md5value', 'MD5'], ['product', '厂商'], ['version', '版本号'], ['filesize', '大小'],
   ['byteType', '大小类别'], ['bah', '备案号'], ['catType', '类别'], ['photos', '介绍组图'], ['content', '采集内容'],
 ] as const
@@ -83,7 +87,7 @@ const seedRules: Rule[] = [
   { id: 'r1', siteId: 's1', type: 'list', name: 'APKPure 游戏列表', source: { type: 'click', url: 'https://apkpure.com/game?page={page}', titleRule: '.p1::text', detailUrlRule: 'a.dd::attr(href)' }, tested: true, updatedAt: '2025-05-20 11:20' },
   { id: 'r2', siteId: 's1', type: 'detail', name: 'APKPure 详情页', sampleUrl: 'https://apkpure.com/pubg-mobile/com.tencent.ig', fields: DEFAULT_DETAIL_FIELDS, tested: true, updatedAt: '2025-05-20 11:26' },
   { id: 'r3', siteId: 's2', type: 'list', name: 'Uptodown 工具列表', source: { type: 'click', url: 'https://uptodown.com/android/tools/{page}', titleRule: '.name::text', detailUrlRule: 'a::attr(href)' }, tested: true, updatedAt: '2025-05-21 16:02' },
-  { id: 'r4', siteId: 's2', type: 'detail', name: 'Uptodown 详情页', sampleUrl: 'https://telegram.en.uptodown.com/android', fields: DEFAULT_DETAIL_FIELDS.map((f) => ({ ...f })), tested: false, updatedAt: '2025-05-21 16:10' },
+  { id: 'r4', siteId: 's2', type: 'detail', name: 'Uptodown 详情页', sampleUrl: 'https://telegram.en.uptodown.com/android', fields: DEFAULT_DETAIL_FIELDS.map(f => ({ ...f })), tested: false, updatedAt: '2025-05-21 16:10' },
 ]
 
 const seedTasks: Task[] = [
@@ -133,7 +137,7 @@ function displayTime(value: string): string {
 
 function articleFromRecord(article: ArticleRecord): Article {
   return {
-    id: article.id, taskId: article.taskId ?? undefined, images: article.images, siteId: article.siteId, runId: article.runId ?? undefined, title: article.title,
+    id: article.id, taskId: article.taskId ?? undefined, images: article.images, collectionStatus: article.collectionStatus, collectionError: article.collectionError, filterReason: article.filterReason, downloadStatus: article.downloadStatus, siteId: article.siteId, runId: article.runId ?? undefined, title: article.title,
     version: typeof article.fields.version === 'string' ? article.fields.version : '',
     sourceUrl: article.sourceUrl, fields: article.fields, status: article.rewriteStatus,
     rewritten: article.rewrittenContent || undefined, promptVersion: article.rewritePrompt || undefined, time: displayTime(article.createdAt),
@@ -142,7 +146,7 @@ function articleFromRecord(article: ArticleRecord): Article {
 
 function resourceFromRecord(resource: ResourceRecord): Resource {
   return {
-    id: resource.id, siteId: resource.siteId, kind: resource.kind === 'xapk' ? 'apk' : resource.kind,
+    id: resource.id, siteId: resource.siteId, runId: resource.runId, kind: resource.kind === 'xapk' ? 'apk' : resource.kind,
     name: resource.relativePath.split('/').at(-1) ?? resource.relativePath,
     size: formatFileSize(resource.sizeBytes), path: resource.relativePath, url: resource.sourceUrl, detailUrl: resource.detailUrl,
     watermarked: resource.watermarked ?? false, time: displayTime(resource.createdAt),
@@ -181,7 +185,7 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
   const prompts = promptSettings?.prompts ?? []
   useEffect(() => {
     let cancelled = false
-    void crawler.readRewritePrompts().then(result => {
+    void crawler.readRewritePrompts().then((result) => {
       if (cancelled) return
       if (result.ok) setPromptSettings(result.value)
       else setPromptError(result.error.message)
@@ -213,40 +217,51 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     toastTimer.current = window.setTimeout(() => setToastState(null), 2200)
   }
 
+  const selectedPage = useCrawlerPage()
+  const requestId = useRef(0)
+  const [taskStats, setTaskStats] = useState<NonNullable<import('../remote.ts').SiteCrawlerSnapshot['taskStats']>>({})
+  const [managementVersion, setManagementVersion] = useState(0)
+  const applyManagement = useCallback((data) => {
+    setRules(data.rules.flatMap((rule) => {
+      const revision = data.ruleRevisions.find(item => item.id === rule.activeRevisionId)
+      if (!revision) return []
+      const saved = revision.rule
+      if (saved.list.itemSelector === '__detail_rule__') return [{
+        revision: rule.revision, id: rule.id, siteId: rule.siteId, type: 'detail' as const, name: rule.name,
+        sampleUrl: saved.detail.sampleUrl, contentType: saved.detail.contentType,
+        fields: FIXED_DETAIL_FIELD_META.map(([key, label]) => {
+          const field = saved.detail.fields[key]
+          return { key, label, selector: field?.selector ?? key, multiple: field?.multiple ?? false }
+        }),
+        tested: revision.testedAt !== null, updatedAt: displayTime(rule.updatedAt), code: revision.pythonCode, extraction: saved.aiExtraction, manualPython: saved.pythonExtraction,
+      }]
+      return [{
+        revision: rule.revision, id: rule.id, siteId: rule.siteId, type: 'list' as const, name: rule.name,
+        source: { type: saved.mode === 'browser' ? 'click' as const : saved.list.pagination ?? (saved.aiExtraction?.kind === 'list' ? 'address' as const : 'api' as const), url: saved.list.urlTemplate, firstPageUrl: saved.list.firstPageUrl, titleRule: saved.list.title?.selector ?? '', detailUrlRule: saved.list.link.selector, nextPageSelector: saved.list.nextPageSelector },
+        tested: revision.testedAt !== null, updatedAt: displayTime(rule.updatedAt), code: revision.pythonCode, extraction: saved.aiExtraction, manualPython: saved.pythonExtraction,
+      }]
+    }))
+    setTasks(data.tasks.map(task => ({
+      id: task.id, revision: task.revision, name: task.name, siteId: task.siteId, startPage: task.startPage, endPage: task.endPage,
+      storageRoot: task.storageRoot, maxSizeMb: task.maxSizeMb ?? null, matchYyb: !!task.matchYyb, skipped: task.skipped,
+      watermark: task.watermark ?? data.sites?.some(site => site.id === task.siteId && !!site.watermarkDataUrl), listRuleId: task.listRuleId, detailRuleId: task.detailRuleId,
+      status: task.status === 'queued' ? 'pending' : task.status === 'completed' ? 'done' : task.status === 'interrupted' ? 'failed' : task.status,
+      collected: task.collected, total: task.total, retries: 0, createdAt: displayTime(task.createdAt),
+    })))
+    setTaskStats(data.taskStats ?? {})
+  }, [])
   const refresh = async (): Promise<void> => {
-    const result = await crawler.snapshot()
+    const id = ++requestId.current
+    const result = await crawler.pageSnapshot(selectedPage)
+    if (id !== requestId.current) return
     if (!result.ok) {
       setLoadError(result.error.message)
       setLoading(false)
       return
     }
     setSites(result.value.sites.map(siteFromRecord))
-    setRules(result.value.rules.flatMap(rule => {
-      const revision = result.value.ruleRevisions.find(item => item.id === rule.activeRevisionId)
-      if (!revision) return []
-      const saved = revision.rule
-      if (saved.list.itemSelector === '__detail_rule__') return [{
-        id: rule.id, siteId: rule.siteId, type: 'detail' as const, name: rule.name,
-        sampleUrl: saved.detail.sampleUrl, contentType: saved.detail.contentType,
-        fields: FIXED_DETAIL_FIELD_META.map(([key, label]) => {
-          const field = saved.detail.fields[key]
-          return { key, label, selector: field?.selector ?? key, multiple: field?.multiple ?? false }
-        }),
-        tested: revision.testedAt !== null, updatedAt: displayTime(rule.updatedAt), code: revision.pythonCode,
-      }]
-      return [{
-        id: rule.id, siteId: rule.siteId, type: 'list' as const, name: rule.name,
-        source: { type: saved.mode === 'browser' ? 'click' as const : 'api' as const, url: saved.list.urlTemplate, titleRule: saved.list.title?.selector ?? '', detailUrlRule: saved.list.link.selector },
-        tested: revision.testedAt !== null, updatedAt: displayTime(rule.updatedAt), code: revision.pythonCode,
-      }]
-    }))
-    setTasks(result.value.tasks.map(task => ({
-      id: task.id, revision: task.revision, name: task.name, siteId: task.siteId, startPage: task.startPage, endPage: task.endPage,
-      storageRoot: task.storageRoot,
-      watermark: task.watermark ?? result.value.sites.some(site => site.id === task.siteId && !!site.watermarkDataUrl), listRuleId: task.listRuleId, detailRuleId: task.detailRuleId,
-      status: task.status === 'queued' ? 'pending' : task.status === 'completed' ? 'done' : task.status === 'interrupted' ? 'failed' : task.status,
-      collected: task.collected, total: task.total, retries: 0, createdAt: displayTime(task.createdAt),
-    })))
+    if (selectedPage === 'rules' || selectedPage === 'tasks') setManagementVersion(v => v + 1)
+    else applyManagement(result.value)
     setArticles(result.value.articles.map(articleFromRecord))
     setResources(result.value.resources.map(resourceFromRecord))
     setSyncTargets(result.value.syncTargets)
@@ -258,12 +273,12 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     setLoading(false)
   }
 
-  useEffect(() => { void refresh() }, [crawler])
+  useEffect(() => { void refresh(); return () => { requestId.current++ } }, [crawler, selectedPage])
   useEffect(() => {
-    if (!tasks.some(task => ['running', 'pausing', 'paused', 'cancelling'].includes(task.status)) && !syncTasks.some(task => task.status === 'running') && !articles.some(article => article.images?.some(image => image.status === 'pending'))) return
+    if (!tasks.some(task => ['running', 'pausing', 'paused', 'cancelling'].includes(task.status)) && !syncTasks.some(task => task.status === 'running') && !Object.values(taskStats).some(stats => stats.imagesPending > 0)) return
     const timer = window.setInterval(() => { void refresh() }, 1500)
     return () => window.clearInterval(timer)
-  }, [crawler, tasks, syncTasks, articles])
+  }, [crawler, tasks, syncTasks, taskStats, selectedPage])
 
   const saveSite = async (site: Site): Promise<boolean> => {
     const timestamp = new Date().toISOString()
@@ -277,7 +292,7 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     }
     const result = await crawler.saveSite(record, site.id ? site.revision : null)
     if (!result.ok) { toastMsg(`保存失败：${result.error.message}`, 'error'); return false }
-    setSites(current => {
+    setSites((current) => {
       const saved = siteFromRecord(result.value)
       return current.some(item => item.id === saved.id) ? current.map(item => item.id === saved.id ? saved : item) : [saved, ...current]
     })
@@ -298,14 +313,14 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     if (!site) { toastMsg('保存失败：采集站点不存在', 'error'); return false }
     const rule = draft.type === 'list' ? {
       version: SITE_CRAWLER_CONTRACT_VERSION, mode: draft.source.type === 'click' ? 'browser' as const : 'http' as const,
-      list: { urlTemplate: draft.source.url, itemSelector: '__list_rule__', link: { selector: draft.source.detailUrlRule || 'url', required: true as const }, ...(draft.source.titleRule ? { title: { selector: draft.source.titleRule } } : {}) },
+      list: { urlTemplate: draft.source.url, ...(draft.source.type !== 'click' ? { pagination: draft.source.type } : {}), firstPageUrl: draft.source.firstPageUrl?.trim() || undefined, ...(draft.source.type === 'click' && draft.source.nextPageSelector ? { nextPageSelector: draft.source.nextPageSelector } : {}), itemSelector: '__list_rule__', link: { selector: draft.source.detailUrlRule || 'url', required: true as const }, ...(draft.source.titleRule ? { title: { selector: draft.source.titleRule } } : {}) },
       detail: { sampleUrl: site.url, fields: { title: { selector: 'title', required: true } }, resources: [] },
     } : {
       version: SITE_CRAWLER_CONTRACT_VERSION, mode: 'http' as const,
       list: { urlTemplate: `${site.url}${site.url.includes('?') ? '&' : '?'}page={page}`, itemSelector: '__detail_rule__', link: { selector: 'a', required: true as const } },
       detail: { sampleUrl: draft.sampleUrl, contentType: draft.contentType, fields: Object.fromEntries(draft.fields.map(field => [field.key, { selector: field.selector || field.key, multiple: field.multiple, required: field.key === 'title' }])), resources: [] },
     }
-    const revision: RuleRevisionRecord = { id: revisionId, ruleId: RuleId(draft.id), number: 1, rule, ...(draft.code ? { pythonCode: draft.code } : {}), testedAt: draft.tested ? timestamp : null, createdAt: timestamp }
+    const revision: RuleRevisionRecord = { id: revisionId, ruleId: RuleId(draft.id), number: 1, rule: draft.manualPython ? { ...rule, pythonExtraction: true } : draft.extraction ? { ...rule, aiExtraction: draft.extraction } : rule, ...(draft.code ? { pythonCode: draft.code } : {}), testedAt: draft.tested ? timestamp : null, createdAt: timestamp }
     const base: RuleRecord = { id: RuleId(draft.id), siteId: SiteId(draft.siteId), revision: 0, name: draft.name, activeRevisionId: revisionId, createdAt: timestamp, updatedAt: timestamp }
     const saved = await crawler.saveRuleConfiguration(base, revision)
     if (!saved.ok) { toastMsg(`保存失败：${saved.error.message}`, 'error'); return false }
@@ -313,11 +328,7 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
   }
 
   const deleteRule = async (rule: Rule): Promise<boolean> => {
-    const snapshot = await crawler.snapshot()
-    if (!snapshot.ok) { toastMsg(`删除失败：${snapshot.error.message}`, 'error'); return false }
-    const persisted = snapshot.value.rules.find(item => item.id === rule.id)
-    if (!persisted) return false
-    const result = await crawler.deleteRule(RuleId(rule.id), persisted.revision)
+    const result = await crawler.deleteRule(RuleId(rule.id), rule.revision)
     if (!result.ok) { toastMsg(`删除失败：${result.error.message}`, 'error'); return false }
     await refresh(); return true
   }
@@ -328,9 +339,9 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     const record: TaskRecord = {
       id: TaskId(task.id), siteId: SiteId(task.siteId), listRuleId: RuleId(task.listRuleId), detailRuleId: RuleId(task.detailRuleId),
       revision: existing ? existing.revision + 1 : 0, name: task.name, startPage: task.startPage, endPage: task.endPage,
-      storageRoot: task.storageRoot, watermark: task.watermark,
+      storageRoot: task.storageRoot, watermark: task.watermark, maxSizeMb: task.maxSizeMb, matchYyb: task.matchYyb,
       status: existing ? (existing.status === 'pending' ? 'queued' : existing.status === 'done' ? 'completed' : existing.status) : 'queued',
-      collected: existing?.collected ?? 0, total: existing?.total ?? 0, skipped: 0,
+      collected: existing?.collected ?? 0, total: existing?.total ?? 0, skipped: existing?.skipped ?? 0,
       createdAt: existing ? new Date(existing.createdAt.replace(' ', 'T') + ':00+08:00').toISOString() : timestamp, updatedAt: timestamp,
     }
     const result = await crawler.saveTask(record, existing?.revision ?? null)
@@ -356,10 +367,10 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     await refresh(); return true
   }
 
-  const loadArticlesPage = async (page: number, pageSize: number, siteId: string, keyword: string) => {
-    const result = await crawler.listArticlesPage(page, pageSize, siteId ? SiteId(siteId) : null, keyword)
+  const loadArticlesPage = async (page: number, pageSize: number, siteId: string, keyword: string, contentStatus: TaskArticleQuery['contentStatus'], rewriteStatus = 'all') => {
+    const result = await crawler.listArticlesPage(page, pageSize, siteId ? SiteId(siteId) : null, keyword, contentStatus, rewriteStatus)
     if (!result.ok) return { ok: false as const, message: result.error.message }
-    return { ok: true as const, items: result.value.items.map(articleFromRecord), total: result.value.total }
+    return { ok: true as const, items: result.value.items.map(articleFromRecord), resources: (result.value.resources ?? []).map(resourceFromRecord), total: result.value.total }
   }
 
   const deleteArticles = async (ids: readonly string[]): Promise<boolean> => {
@@ -370,11 +381,11 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     return true
   }
 
-  const loadTaskArticlesPage = async (taskId: string, page: number, pageSize: number) => {
-    const result = await crawler.listTaskArticlesPage(TaskId(taskId), page, pageSize)
+  const loadTaskArticlesPage = useCallback(async (taskId: string, page: number, pageSize: number, query: TaskArticleQuery) => {
+    const result = await crawler.listTaskArticlesPage(TaskId(taskId), page, pageSize, query)
     if (!result.ok) return { ok: false as const, message: result.error.message }
-    return { ok: true as const, items: result.value.items.map(articleFromRecord), total: result.value.total }
-  }
+    return { ok: true as const, items: result.value.items.map(articleFromRecord), resources: (result.value.resources ?? []).map(resourceFromRecord), total: result.value.total }
+  }, [crawler])
 
   const loadRunArticles = async (runId: string) => {
     const result = await crawler.listRunArticles(TaskRunId(runId))
@@ -388,18 +399,25 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     return result
   }
 
-  const clearTaskArticles = async (taskId: string): Promise<boolean> => {
-    const result = await crawler.clearTaskArticles(TaskId(taskId))
+  const clearTaskArticles = async (taskId: string, deleteFiles: boolean): Promise<boolean> => {
+    const result = await crawler.clearTaskArticles(TaskId(taskId), deleteFiles)
     if (!result.ok) { toastMsg(`清空失败：${result.error.message}`, 'error'); return false }
     await refresh()
-    toastMsg(`已清空 ${result.value.deletedArticles} 条采集数据${result.value.failedImages ? `，${result.value.failedImages} 张图片删除失败` : ''}`, result.value.failedImages ? 'warning' : 'success')
+    const fileResult = deleteFiles
+      ? `，删除 ${result.value.deletedResources} 个本地资源${result.value.failedImages ? `，${result.value.failedImages} 个文件删除失败` : ''}`
+      : '，本地文件已保留'
+    toastMsg(`已清空 ${result.value.deletedArticles} 条采集数据${fileResult}`, result.value.failedImages ? 'warning' : 'success')
     return true
   }
 
   const rewriteArticle = async (id: string, promptId: string, contentType: 'software' | 'game') => {
     const result = await crawler.rewriteArticle(ArticleId(id), promptId, contentType)
     if (!result.ok) return { ok: false as const, message: result.error.message }
-    return { ok: true as const, article: articleFromRecord(result.value) }
+    const article = articleFromRecord(result.value)
+    setArticles(current => current.map(item => item.id === id
+      ? { ...item, status: article.status, rewritten: article.rewritten, promptVersion: article.promptVersion }
+      : item))
+    return { ok: true as const, article }
   }
 
   const openResourceDirectory = async (id: string) => {
@@ -419,11 +437,9 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     return { ok: true as const, items: result.value.items.map(resourceFromRecord), total: result.value.total }
   }
 
-  const testListSource = async (siteId: string, source: ListSource) => {
-    const site = sites.find(item => item.id === siteId)
-    if (!site) return { ok: false as const, message: '采集站点不存在' }
+  const buildAiRule = async (request: AiRuleRequest) => {
     try {
-      const result = await crawler.testListSource({ site: siteToRecord(site), type: source.type, url: source.url, page: 1 })
+      const result = await crawler.buildAiRule(request)
       if (!result.ok) return { ok: false as const, message: result.error.message }
       return { ok: true as const, value: result.value }
     } catch (error) {
@@ -431,21 +447,9 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     }
   }
 
-  const testDetailSource = async (siteId: string, url: string) => {
-    const site = sites.find(item => item.id === siteId)
-    if (!site) return { ok: false as const, message: '采集站点不存在' }
+  const runPythonRule = async (code: string, ruleType: 'list' | 'detail', argument: string, sampleRule?: PythonRuleRunRequest['sampleRule']) => {
     try {
-      const result = await crawler.testDetailSource({ site: siteToRecord(site), url })
-      if (!result.ok) return { ok: false as const, message: result.error.message }
-      return { ok: true as const, value: result.value }
-    } catch (error) {
-      return { ok: false as const, message: error instanceof Error ? error.message : String(error) }
-    }
-  }
-
-  const runPythonRule = async (code: string, ruleType: 'list' | 'detail', argument: string) => {
-    try {
-      const result = await crawler.runPythonRule({ code, ruleType, argument, timeoutMs: 30_000 })
+      const result = await crawler.runPythonRule({ code, ruleType, argument, timeoutMs: 30_000, ...(sampleRule ? { sampleRule } : {}) })
       if (!result.ok) return { ok: false as const, message: result.error.message }
       return { ok: true as const, value: result.value }
     } catch (error) {
@@ -520,26 +524,26 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
   tasksRef.current = tasks
 
   const emitOutputs = (t: Task) => {
-    const site = slug(sitesRef.current.find((s) => s.id === t.siteId)?.name ?? 'site')
+    const site = slug(sitesRef.current.find(s => s.id === t.siteId)?.name ?? 'site')
     const picks = [APPS[Math.floor(Math.random() * APPS.length)], APPS[Math.floor(Math.random() * APPS.length)]]
     const time = now()
-    setResources((rs) => [
+    setResources(rs => [
       ...picks.flatMap((a, i) => [
         { id: uid('r'), siteId: t.siteId, taskId: t.id, kind: 'image' as const, name: 'screenshot_01.webp', size: '254 KB', path: `/data/crawler/${site}/${slug(a.t)}/screenshot_01.webp`, url: IMG[(i + 2) % 4], watermarked: t.watermark, time },
         { id: uid('r'), siteId: t.siteId, taskId: t.id, kind: 'apk' as const, name: `${slug(a.t)}_${a.v}.apk`, size: '86.2 MB', path: `/data/crawler/${site}/${slug(a.t)}/${slug(a.t)}_${a.v}.apk`, watermarked: false, time },
       ]),
       ...rs,
     ])
-    setArticles((as) => [
-      ...picks.map((a) => ({ id: uid('a'), siteId: t.siteId, title: a.t, version: a.v, sourceUrl: `${t.entryUrl}/${slug(a.t)}`, original: a.d, status: 'raw' as const, time })),
+    setArticles(as => [
+      ...picks.map(a => ({ id: uid('a'), siteId: t.siteId, title: a.t, version: a.v, sourceUrl: `${t.entryUrl}/${slug(a.t)}`, original: a.d, status: 'raw' as const, time })),
       ...as,
     ])
   }
 
   return {
-    sites, setSites, rules, setRules, tasks, setTasks, resources, setResources, articles, setArticles,
+    sites, setSites, rules, setRules, tasks, setTasks, taskStats, resources, setResources, articles, setArticles,
     prompts, promptSettings, promptError, savePromptSettings, proxies, setProxies, toast, toastMsg, loading, loadError, refresh, clearCollectedData,
-    saveSite, deleteSite, saveRule, deleteRule, saveTask, deleteTask, startTask, pauseTask, testListSource, testDetailSource, runPythonRule, loadArticlesPage, loadTaskArticlesPage, loadRunArticles, clearTaskArticles, rewriteArticle, deleteArticles, deleteResource, openResourceDirectory, loadResourcesPage, readResourceImage: (id: string) => crawler.readResourceImage(ResourceId(id)), pickDirectory,
+    crawler, managementVersion, applyManagement, saveSite, deleteSite, saveRule, deleteRule, saveTask, deleteTask, startTask, pauseTask, buildAiRule, runPythonRule, loadArticlesPage, loadTaskArticlesPage, loadRunArticles, clearTaskArticles, rewriteArticle, deleteArticles, deleteResource, openResourceDirectory, loadResourcesPage, readResourceImage: (id: string) => crawler.readResourceImage(ResourceId(id)), pickDirectory,
     syncTargets, fieldMappings, syncRuns, taskRuns, syncTasks, saveSyncTarget, deleteSyncTarget, testSyncTarget, loadMysqlColumns, saveFieldMapping, deleteFieldMapping, synchronize,
     retryTaskImages: async (id: string) => {
       const result = await crawler.retryTaskImages(TaskId(id))
@@ -548,7 +552,7 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     },
     getSystemSettings: () => crawler.getSystemSettings(), saveSystemSettings: (settings: CrawlerSystemSettings) => crawler.saveSystemSettings(settings),
     queryLocalData, loadMysqlCategories, saveSyncTask, deleteSyncTask, startSyncTask, loadArticleSyncStatus, loadSyncLogsPage,
-    siteName: (id: string) => sites.find((s) => s.id === id)?.name ?? '—',
+    siteName: (id: string) => sites.find(s => s.id === id)?.name ?? '—',
   }
 }
 
@@ -682,7 +686,6 @@ def crawl_detail(url: str) -> dict:
         "apptitle": first(source, r"class=[\\\"'][^\\\"']*mob_del_name[^\\\"']*[\\\"'][^>]*>.*?<h1[^>]*>(.*?)</h1>"),
         "thumb": urljoin(final_url, thumb) if thumb else "",
         "keywords": "",
-        "contenturl": final_url,
         "apkname": "",
         "apkpgname": info(source, "包名"),
         "md5value": info(source, "MD5"),
