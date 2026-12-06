@@ -82,7 +82,7 @@ function styleInjectionModule(
  * Everything else under @deepseek-ai/* is either a module-table entry
  * (external) or a leak the purity gate rejects.
  */
-export const INLINE_SAFE = /^(?:@deepseek-ai\/dsh-(?:file-reference|session|llm|tools|brand|official-bundles|deque|output-retention|typert-protocol|util-crypto|util-time|util-values|util-workspace-path)(?:\/|$)|@deepseek-ai\/dsh-util-file-drag$|@deepseek-ai\/dsh-token-meter\/client$|@deepseek-ai\/dsh-commands\/builtin$|@deepseek-ai\/dsh-native-command\/types$|@deepseek-ai\/dsh-host-open-in-app\/shared$|@deepseek-ai\/dsh-plugin-manager\/registry$|@deepseek-ai\/dsh-agent-preset-registry\/display$|@deepseek-ai\/dsh-api-workspace-controller\/default-workspace$|@deepseek-ai\/dsh-spill-policy\/notice$)/
+export const INLINE_SAFE = /^(?:@deepseek-ai\/dsh-(?:file-reference|session|llm|tools|brand|official-bundles|deque|experimental-site-crawler-contract|output-retention|typert-protocol|util-crypto|util-time|util-values|util-workspace-path)(?:\/|$)|@deepseek-ai\/dsh-util-file-drag$|@deepseek-ai\/dsh-token-meter\/client$|@deepseek-ai\/dsh-commands\/builtin$|@deepseek-ai\/dsh-native-command\/types$|@deepseek-ai\/dsh-host-open-in-app\/shared$|@deepseek-ai\/dsh-plugin-manager\/registry$|@deepseek-ai\/dsh-agent-preset-registry\/display$|@deepseek-ai\/dsh-api-workspace-controller\/default-workspace$|@deepseek-ai\/dsh-spill-policy\/notice$)/
 
 /**
  * Vendored framework libraries: rescoped into @deepseek-ai, so the gate below
@@ -884,8 +884,12 @@ function clientConfig(
     }, {
       name: 'dsh-css-text-inline',
       resolveId(source: string, importer: string | undefined) {
-        if (!source.endsWith(`.css${INLINE_CSS_QUERY}`)) return null
-        const stylesheet = source.slice(0, -INLINE_CSS_QUERY.length)
+        const emittedSuffix = `.css${CSS_VIRTUAL_SUFFIX}${INLINE_CSS_QUERY}`
+        const sourceSuffix = `.css${INLINE_CSS_QUERY}`
+        if (!source.endsWith(sourceSuffix) && !source.endsWith(emittedSuffix)) return null
+        const stylesheet = source.endsWith(emittedSuffix)
+          ? `${source.slice(0, -emittedSuffix.length)}.css`
+          : source.slice(0, -INLINE_CSS_QUERY.length)
         const abs = importer !== undefined ? sourceAssetPath(stylesheet, importer) : stylesheet
         return INLINE_CSS_VIRTUAL_PREFIX + abs + CSS_VIRTUAL_SUFFIX
       },
@@ -907,11 +911,15 @@ function clientConfig(
       },
       async load(virtualId: string) {
         if (!virtualId.startsWith(GLOBAL_CSS_VIRTUAL_PREFIX)) return null
-        const fileId = virtualId.slice(GLOBAL_CSS_VIRTUAL_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
+        const inlineVirtualSuffix = `${CSS_VIRTUAL_SUFFIX}${INLINE_CSS_QUERY}`
+        const inline = virtualId.endsWith(inlineVirtualSuffix)
+        const suffixLength = inline ? inlineVirtualSuffix.length : CSS_VIRTUAL_SUFFIX.length
+        const fileId = virtualId.slice(GLOBAL_CSS_VIRTUAL_PREFIX.length, -suffixLength)
         this.addWatchFile(fileId)
         const source = await readFile(fileId)
         const stylesheetAssets = assets.urlRewrite(this, fileId)
         const { code } = transform({ filename: fileId, code: source, minify: true, ...stylesheetAssets.options })
+        if (inline) return `export default ${stylesheetSource(code.toString(), stylesheetAssets.references)};`
         return styleInjectionModule(id, fileId, stylesheetSource(code.toString(), stylesheetAssets.references))
       },
     }, assets.plugin],
@@ -991,7 +999,10 @@ function clientInputIsolation(id: string): {
 function clientInputFile(id: string): string {
   const prefix = [CSS_VIRTUAL_PREFIX, GLOBAL_CSS_VIRTUAL_PREFIX, INLINE_CSS_VIRTUAL_PREFIX]
     .find(prefix => id.startsWith(prefix))
-  return prefix === undefined ? id : id.slice(prefix.length, -CSS_VIRTUAL_SUFFIX.length)
+  if (prefix === undefined) return id
+  const inlineVirtualSuffix = `${CSS_VIRTUAL_SUFFIX}${INLINE_CSS_QUERY}`
+  const suffixLength = id.endsWith(inlineVirtualSuffix) ? inlineVirtualSuffix.length : CSS_VIRTUAL_SUFFIX.length
+  return id.slice(prefix.length, -suffixLength)
 }
 
 /** Chain tsc's emitted maps into any Client bundle that consumes `lib/types`. */

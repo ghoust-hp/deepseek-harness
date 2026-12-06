@@ -1,0 +1,16 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "lib/types", "types": ["node"] },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.spec.ts", "lib"],
+  "references": [
+    { "path": "../../../vendor/cordis" },
+    { "path": "../../llm/llm" },
+    { "path": "../../credentials/credentials" },
+    { "path": "../../util/native-command" },
+    { "path": "../../sandbox/sandbox" },
+    { "path": "../../subprocess/subprocess" },
+    { "path": "../../storage/storage-domain" },
+    { "path": "../site-crawler-contract" }
+  ]
+}

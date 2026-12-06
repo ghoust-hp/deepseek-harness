@@ -414,6 +414,13 @@
       "@deepseek-ai/dsh-native-command/types": ["./packages/util/native-command/src/types.ts"],
       "@deepseek-ai/dsh-message-quotes/client": ["./packages/session/message-quotes/src/client/index.ts"],
       "@deepseek-ai/dsh-ptc-runtime-node/configuration": ["./packages/ptc-runtime/ptc-runtime-node/src/configuration.ts"],
+      "@deepseek-ai/dsh-experimental-site-crawler-contract": ["./packages/experimental/site-crawler-contract/src"],
+      "@deepseek-ai/dsh-experimental-site-crawler-contract/types": ["./packages/experimental/site-crawler-contract/src/index.ts"],
+      "@deepseek-ai/dsh-experimental-site-crawler-engine-crawlee": ["./packages/experimental/site-crawler-engine-crawlee/src"],
+      "@deepseek-ai/dsh-experimental-site-crawler-host": ["./packages/experimental/site-crawler-host/src"],
+      "@deepseek-ai/dsh-experimental-site-crawler-remote": ["./packages/experimental/site-crawler-remote/src"],
+      "@deepseek-ai/dsh-experimental-site-crawler-tools": ["./packages/experimental/site-crawler-tools/src"],
+      "@deepseek-ai/dsh-experimental-site-crawler-ui": ["./packages/experimental/site-crawler-ui/src"],
       // BEGIN generated package aliases — pnpm run gen-tsconfig-paths
       "@deepseek-ai/dsh-acp": ["./packages/acp/acp/src"],
       "@deepseek-ai/dsh-acp-app": ["./packages/bundle/acp-app/src"],

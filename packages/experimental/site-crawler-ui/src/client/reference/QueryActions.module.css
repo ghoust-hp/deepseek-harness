@@ -1,0 +1,13 @@
+.actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-inline-size: 100%;
+}
+
+.actions > button {
+  flex: none;
+  white-space: nowrap;
+}

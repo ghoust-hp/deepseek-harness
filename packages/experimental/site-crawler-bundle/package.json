@@ -1,0 +1,46 @@
+{
+  "name": "@deepseek-ai/dsh-experimental-site-crawler-bundle",
+  "description": "Built-in site collection rules, testing, and task execution for Web and Desktop profiles",
+  "version": "0.2.2-alpha.3",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./src/*": "./src/*",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/types/**/*.d.ts",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": ">=24.9",
+    "dsh": ">=0.2.2-alpha.3 <0.2.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-storage-sqlite": "workspace:*",
+    "@deepseek-ai/dsh-experimental-site-crawler-engine-crawlee": "workspace:*",
+    "@deepseek-ai/dsh-experimental-site-crawler-host": "workspace:*",
+    "@deepseek-ai/dsh-experimental-site-crawler-remote": "workspace:*",
+    "@deepseek-ai/dsh-experimental-site-crawler-tools": "workspace:*",
+    "@deepseek-ai/dsh-experimental-site-crawler-ui": "workspace:*"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "workspace:~"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "workspace:~"
+  }
+}
