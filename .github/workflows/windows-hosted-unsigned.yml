@@ -1,0 +1,35 @@
+name: Windows x64 unsigned test installer
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      DSH_HOSTED_UNSIGNED_TEST: '1'
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v5.0.0
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Package unsigned Windows installer
+        shell: pwsh
+        run: |
+          'DSH_DESKTOP_APP_ID=com.deepseek.harness' | Set-Content apps/desktop/.env.windows
+          pnpm run package:desktop:win:x64:unsigned
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: windows-x64-unsigned-${{ github.sha }}
+          path: apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/*.exe
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 14
