@@ -426,6 +426,7 @@ export interface SyncTargetRecord {
   readonly username: string
   readonly password: string
   /** Public HTTP(S) origin serving downloaded images. */
+  readonly apkDownloadPrefix?: string | undefined
   readonly imageOrigin?: string | undefined
   readonly createdAt: string
   readonly updatedAt: string
@@ -540,10 +541,12 @@ export const rewritePromptSettingsSchema = z.object({
     content: z.string().max(100_000).refine(value => value.includes('{content}')),
     createdAt: z.string().min(1),
     type: z.enum(['software', 'game']).default('software'),
+    isDefault: z.boolean().optional(),
   }).strip()).max(1000),
   activeId: z.string().optional(),
 }).strict().transform(({ prompts }) => ({ prompts })).refine(settings =>
-  new Set(settings.prompts.map(prompt => prompt.id)).size === settings.prompts.length,
+  new Set(settings.prompts.map(prompt => prompt.id)).size === settings.prompts.length &&
+  ['software', 'game'].every(type => settings.prompts.filter(prompt => prompt.type === type && prompt.isDefault).length <= 1),
 )
 export type RewritePromptSettings = z.infer<typeof rewritePromptSettingsSchema>
 
@@ -554,6 +557,11 @@ export const syncTargetRecordSchema: z.ZodType<SyncTargetRecord> = z.object({
   id: z.string().min(1).transform(SyncTargetId), name: z.string().trim().min(1).max(200),
   host: z.string().trim().min(1).max(253), port: z.number().int().min(1).max(65535),
   database: z.string().regex(/^[A-Za-z0-9_$-]{1,64}$/), username: z.string().min(1).max(128), password: z.string().max(4096),
+  apkDownloadPrefix: z.string().trim().max(2048).optional().refine(value => {
+    if (value === undefined) return true
+    const url = URL.parse(value)
+    return !!url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !/[?#]/u.test(value)
+  }, '请输入 HTTP 或 HTTPS 下载目录地址'),
   imageOrigin: z.string().trim().max(2048).optional().refine((value) => {
     if (value === undefined) return true
     const url = URL.parse(value)

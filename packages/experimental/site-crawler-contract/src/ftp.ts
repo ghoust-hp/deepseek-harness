@@ -36,7 +36,7 @@ export interface SiteCrawlerFtp {
   remove(id: FtpId): Promise<void>
   test(connection: FtpConnection): Promise<void>
   /** Upload the recorded APK and return its absolute path on the selected server. */
-  uploadApk(destination: ApkDestination, resource: ResourceRecord): Promise<string>
+  uploadApk(destination: ApkDestination, resource: ResourceRecord, preserveFilename?: boolean): Promise<string>
   browse(id: FtpId, path: readonly string[]): Promise<FtpEntry[]>
 }
 declare module '@deepseek-ai/cordis' {

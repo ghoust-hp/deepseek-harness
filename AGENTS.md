@@ -121,6 +121,12 @@ Before pushing, follow [dsh-pre-push-checks](.agents/skills/dsh-pre-push-checks/
 - Develop with `build:artifacts`; before claiming completion, run `build:check` after the latest `build:artifacts`, or `build` ([layout](docs/development.md#typescript-project-layout)).
 - **Web browser automation and GIF recording:** launch with `pnpm dsh web --patch apps/web/tests/pin-browse-picker.overlay.yml` to use the [in-page directory picker](apps/web/tests/pin-browse-picker.overlay.yml); omit this override only when testing native picker behavior explicitly.
 
+## 采集器配置提交
+
+每次提交前，从当前采集器 SQLite 库执行 `python3 scripts/export-site-crawler-config.py > config/site-crawler/config.sql`（自定义库路径作为第一个参数传入），核对差异并随代码提交配置变更。导出范围包括站点、规则和历史版本、目标数据库及字段映射、采集参数、请求频率、系统设置和仿写提示词。新增配置表或配置字段时同步更新导出清单。快照仅用于导入已初始化的空配置表，目标库密码须在部署环境填写。
+
+采集任务、运行记录、同步执行任务及日志、采集正文、资源索引、图片、水印文件和 APK 留在运行环境。提交前检查暂存文件及配置内容，排除运行库、备份、凭据和嵌入的资源数据。
+
 ## Secrets / .env
 
 Windows packaging/signing: [required reading](apps/desktop/windows-signing/README.md).

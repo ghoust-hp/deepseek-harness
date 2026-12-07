@@ -221,7 +221,9 @@
   min-height: 0;
 }
 
-.crawler-inner-ui:has(> .crawler-prompt-page),
+.crawler-inner-ui:has(.crawler-prompt-page),
+.crawler-inner-ui > div:has(.crawler-prompt-page),
+.crawler-inner-ui div:has(> .crawler-prompt-page),
 .crawler-prompt-page {
   height: 100%;
 }

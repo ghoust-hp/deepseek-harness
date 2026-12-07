@@ -90,7 +90,7 @@ export function TaskDetails({ task, status, siteName, listRuleName, detailRuleNa
     <section className={css.results} aria-labelledby={`${id}-results`}>
       <header className={css.resultsHeader}>
         <h3 id={`${id}-results`}>{t('taskDetailsResults')}</h3>
-        <span role="status">{loading ? t('queryRunning') : results && t('taskDetailsResultsCount', { count: results.total })}</span>
+        {loading && <span role="status">{t('queryRunning')}</span>}
       </header>
       <form className={css.filters} aria-label={t('query')} onSubmit={search}>
         <label className={css.keyword} htmlFor={`${id}-keyword`}>
@@ -120,8 +120,8 @@ export function TaskDetails({ task, status, siteName, listRuleName, detailRuleNa
         {loading && !results && <div className={css.loading}><Loader2 size={20} aria-hidden="true" className="animate-spin" /></div>}
         {!loading && error === null && results?.total === 0 && <Empty text={t('taskDetailsEmpty')} />}
       </div>
-      {results && results.total > 0 && <div className={css.pagination}>
-        <Pagination page={results.request.page} pageSize={results.request.pageSize} total={results.total} showTotal={false}
+      {results && <div className={css.pagination}>
+        <Pagination page={results.request.page} pageSize={results.request.pageSize} total={results.total}
           onPageChange={page => { if (!loading) setRequest({ ...results.request, page }) }}
           onPageSizeChange={pageSize => { if (!loading) setRequest({ ...results.request, page: 1, pageSize }) }} />
       </div>}

@@ -7,17 +7,19 @@ import { Card } from './ui.tsx'
 import styles from './SiteListLayout.module.css'
 
 /** Display the site selector alongside the selected site's list. */
-export function SiteListLayout({ sites, selected, onSelect, t, children }: PropsLocale<'siteCrawler'> & {
-  sites: readonly Site[]
+export function SiteListLayout({ sites, selected, onSelect, t, heading = t('querySite'), allLabel = t('queryAllSites'), children }: PropsLocale<'siteCrawler'> & {
+  sites: readonly Pick<Site, 'id' | 'name'>[]
+  heading?: string
+  allLabel?: string
   selected: string
   onSelect: (id: string) => void
   children: ReactNode
 }) {
-  const options = [{ id: '', name: t('queryAllSites') }, ...sites]
+  const options = [{ id: '', name: allLabel }, ...sites]
   return <div className={styles.layout}>
     <Card className={styles.sidebar!}>
-      <div className={styles.heading}>{t('querySite')}</div>
-      <nav aria-label={t('querySite')} className={styles.options}>
+      <div className={styles.heading}>{heading}</div>
+      <nav aria-label={heading} className={styles.options}>
         {options.map(({ id, name }) => {
           const Icon = id ? Globe : Layers
           return <button key={id} type="button" title={name} aria-pressed={id === selected} onClick={() => onSelect(id)}>

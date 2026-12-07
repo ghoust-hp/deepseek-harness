@@ -6,10 +6,12 @@ import { CircleHelp, Plus, Trash2, CheckCircle2, XCircle, Loader2, Zap, Upload }
 import { DestructiveDialog, useDestructiveAction, Card, CardHead, Badge, Button, Field, FilterBar, FilterField, Input, Pagination, Textarea, Select, Toggle, Segmented, Modal, Th, Td, Empty, cx } from '../ui.tsx'
 import { useStore, uid, now, type Proxy } from '../store.tsx'
 
+import { SiteListLayout } from '../SiteListLayout.tsx'
+
 export default function Settings({ tab, t }: PropsLocale<'siteCrawler'> & { tab: number }) {
   const { promptSettings, promptError } = useStore()
-  if (tab === 0) return promptSettings ? <Prompts t={t} /> : <Empty text={promptError ? `提示词读取失败：${promptError}` : '正在读取提示词…'} />
-  if (tab === 1) return <Proxies />
+  if (tab === 1) return promptSettings ? <Prompts t={t} /> : <Empty text={promptError ? `提示词读取失败：${promptError}` : '正在读取提示词…'} />
+  if (tab === 3) return <Proxies />
   return <div className="space-y-4"><CollectedData /><SystemParameters t={t} /></div>
 }
 
@@ -151,23 +153,22 @@ function Prompts({ t }: PropsLocale<'siteCrawler'>) {
   const [confirmDeletion, deletionDialog] = useDestructiveAction()
   const [keyword, setKeyword] = useState('')
   const [type, setType] = useState('')
-  const [query, setQuery] = useState({ keyword: '', type: '' })
+  const [query, setQuery] = useState('')
   const filterId = useId()
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
   const [draft, setDraft] = useState(null)
   const [saving, setSaving] = useState(false)
   const filtered = [...prompts].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).filter(prompt =>
-    (!query.type || prompt.type === query.type) &&
-    prompt.name.toLowerCase().includes(query.keyword.toLowerCase()),
+    (!type || prompt.type === type) &&
+    prompt.name.toLowerCase().includes(query.toLowerCase()),
   )
   const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)))
   const items = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)
 
   const resetQuery = () => {
     setKeyword('')
-    setType('')
-    setQuery({ keyword: '', type: '' })
+    setQuery('')
     setPage(1)
   }
 
@@ -182,6 +183,7 @@ function Prompts({ t }: PropsLocale<'siteCrawler'>) {
     if (!draft || !draft.name.trim()) return
     if (!draft.content.includes(CONTENT_VARIABLE)) return toastMsg('提示词内容必须包含 {content}', 'error')
     const entry = { ...draft, name: draft.name.trim(), id: draft.id || crypto.randomUUID(), createdAt: draft.createdAt || now() }
+    if (draft.id && prompts.find(item => item.id === draft.id)?.type !== entry.type) entry.isDefault = false
     const records = draft.id ? prompts.map(prompt => prompt.id === draft.id ? entry : prompt) : [...prompts, entry]
     if (await persist(records)) {
       setDraft(null)
@@ -196,31 +198,37 @@ function Prompts({ t }: PropsLocale<'siteCrawler'>) {
     toastMsg('提示词已删除')
   }
 
-  return <div className="crawler-prompt-page">
-    {deletionDialog}
-    <FilterBar t={t} onQuery={() => { setQuery({ keyword: keyword.trim(), type }); setPage(1) }} onReset={resetQuery}
-      actions={<Button variant="primary" onClick={() => setDraft(blankPrompt())}><Plus className="size-3.5" /> 新增提示词</Button>}>
+  return <>
+    <SiteListLayout t={t} heading={t('promptQueryType')} allLabel={t('promptQueryAllTypes')}
+      sites={promptTypes.map(item => ({ id: item.value, name: item.label }))} selected={type}
+      onSelect={value => { setType(value); setPage(1) }}>
+    <div className="crawler-prompt-page">
+    <FilterBar t={t} onQuery={() => { setQuery(keyword.trim()); setPage(1) }} onReset={resetQuery}
+      actions={<Button variant="primary" onClick={() => setDraft({ ...blankPrompt(), type: type || 'software' })}><Plus className="size-3.5" /> 新增提示词</Button>}>
       <FilterField label={t('keyword')} htmlFor={`${filterId}-keyword`}>
         <Input id={`${filterId}-keyword`} value={keyword} onChange={setKeyword} placeholder={t('promptQueryPlaceholder')} />
-      </FilterField>
-      <FilterField label={t('promptQueryType')} htmlFor={`${filterId}-type`} className="w-36">
-        <Select id={`${filterId}-type`} value={type} onChange={setType} options={promptTypes} placeholder={t('promptQueryAllTypes')} />
       </FilterField>
     </FilterBar>
     <div className="crawler-prompt-scroll">
       {items.length ? <div className="crawler-prompt-grid">{items.map(prompt => <Card key={prompt.id} className="min-w-0 p-4">
         <div className="flex items-center gap-2">
           <span className="min-w-0 flex-1 truncate font-medium" title={prompt.name}>{prompt.name}</span>
+          {prompt.isDefault && <Badge tone="green">{t('defaultPrompt')}</Badge>}
           <Badge>{prompt.type === 'game' ? '游戏' : '软件'}</Badge>
         </div>
         <div className="mt-3 whitespace-nowrap text-[12px] text-mute">创建时间 {prompt.createdAt}</div>
         <div className="mt-3 flex flex-wrap justify-end gap-2 border-t border-line pt-3">
+          {!prompt.isDefault && <Button disabled={saving} variant="outline" onClick={() => void persist(prompts.map(item =>
+            item.type === prompt.type ? { ...item, isDefault: item.id === prompt.id } : item))}>{t('setDefaultPrompt')}</Button>}
           <Button disabled={saving} variant="outline" onClick={() => setDraft({ ...prompt })}>编辑</Button>
           <Button disabled={saving} variant="danger" onClick={() => confirmDeletion({ title: '删除提示词', children: `确定删除提示词“${prompt.name}”吗？`, onConfirm: () => remove(prompt) })}><Trash2 className="size-3.5" /> 删除</Button>
         </div>
       </Card>)}</div> : <Empty text={prompts.length ? '没有符合条件的提示词' : '暂无提示词'} />}
     </div>
     <Card className="px-4 py-3"><Pagination page={currentPage} pageSize={pageSize} total={filtered.length} onPageChange={setPage} onPageSizeChange={(size) => { setPageSize(size); setPage(1) }} /></Card>
+    </div>
+    </SiteListLayout>
+    {deletionDialog}
     {draft && <Modal open onClose={() => { if (!saving) setDraft(null) }} title={draft.id ? '编辑提示词' : '新增提示词'} width={640}
       footer={<><Button variant="outline" disabled={saving} onClick={() => setDraft(null)}>取消</Button><Button variant="primary" disabled={saving || !draft.name.trim()} onClick={() => void save()}>保存</Button></>}>
       <div className="space-y-4">
@@ -229,7 +237,7 @@ function Prompts({ t }: PropsLocale<'siteCrawler'>) {
         <Field label="提示词内容" required hint="使用 {content} 作为原文占位符"><Textarea rows={10} value={draft.content} onChange={content => setDraft({ ...draft, content })} /></Field>
       </div>
     </Modal>}
-  </div>
+  </>
 }
 
 /* ---------- Proxies ---------- */

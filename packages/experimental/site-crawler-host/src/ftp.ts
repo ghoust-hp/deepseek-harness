@@ -67,7 +67,7 @@ export class FtpConnections implements SiteCrawlerFtp {
     })
   }
 
-  async uploadApk(destination: ApkDestination, resource: ResourceRecord): Promise<string> {
+  async uploadApk(destination: ApkDestination, resource: ResourceRecord, preserveFilename = false): Promise<string> {
     const profile = read(await this.credentials.readRecord(keyFor(destination.ftpId)))
     if (!profile || profile.root !== destination.root) throw new Error('FTP 配置已删除或起始目录已变更，请重新选择上传位置')
     if ((resource.kind !== 'apk' && resource.kind !== 'xapk') || !isAbsolute(resource.storageRoot) || !/^[a-f0-9]{64}$/u.test(resource.sha256)) {
@@ -77,7 +77,8 @@ export class FtpConnections implements SiteCrawlerFtp {
     const file = await realpath(resolve(root, resource.relativePath))
     const child = relative(root, file)
     if (!child || isAbsolute(child) || child === '..' || child.startsWith('..' + sep)) throw new Error('APK 文件超出采集目录')
-    const name = resource.sha256 + '.' + resource.kind
+    const name = preserveFilename ? posix.basename(resource.relativePath.replaceAll('\\', '/')) : resource.sha256 + '.' + resource.kind
+    if (!name || /[\r\n\0]/u.test(name) || !name.toLowerCase().endsWith('.' + resource.kind)) throw new Error('APK 文件名无效')
     return this.inDirectory(profile, destination.directory, async client => {
       const temp = '.apk-' + randomUUID() + '.part'
       const handle = await open(file, 'r')

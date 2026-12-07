@@ -158,7 +158,7 @@ const articleSchema = z.object({
 
 const syncTargetSchema: z.ZodType<SyncTargetRecord> = z.object({
   id: syncTargetId, name: z.string().min(1), host: z.string().min(1), port: z.number().int().positive(),
-  database: z.string().min(1), username: z.string().min(1), password: z.string(), imageOrigin: z.string().optional(), createdAt: timestamp, updatedAt: timestamp,
+  database: z.string().min(1), username: z.string().min(1), password: z.string(), apkDownloadPrefix: z.string().optional(), imageOrigin: z.string().optional(), createdAt: timestamp, updatedAt: timestamp,
 })
 const fieldMappingSchema: z.ZodType<FieldMappingRecord> = z.object({
   id: z.string().min(1).transform(FieldMappingId), targetId: syncTargetId, table: z.string().min(1),
@@ -225,4 +225,4 @@ const { articles, resources, ...settingsAndTasks } = siteCrawlerDomainSpec.table
 export const crawlerMetadataSpec = defineDomain({ ...siteCrawlerDomainSpec, version: 3, compatibleVersions: [1, 2], tables: settingsAndTasks })
 
 /** Physical columns are maintained by the crawler on the same SQLite connection as collection records. */
-export const crawlerColumnDomain = defineDomain({ name: 'site_crawler', version: 4, compatibleVersions: [1, 2, 3], layout: 'per-record', tables: {} })
+export const crawlerColumnDomain = defineDomain({ name: 'site_crawler', version: 5, compatibleVersions: [1, 2, 3, 4], layout: 'per-record', tables: {} })

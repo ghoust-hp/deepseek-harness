@@ -188,13 +188,13 @@ it('requires a collected body and finished image downloads for rewriting and a s
   expect(repository.listSyncLogsPage(syncTaskId, 1, 10)).toMatchObject({ total: 1, items: [{ articleId: collected.id, status: 'succeeded' }] })
 })
 
-it.each(['disabled', 'new', 'existing', 'ftp-failure', 'missing'] as const)('synchronizes the selected APK destination for %s', async mode => {
+it.each(['disabled', 'new', 'existing', 'prefix-new', 'prefix-existing', 'ftp-failure', 'missing'] as const)('synchronizes the selected APK destination for %s', async mode => {
   const { repository } = fixture()
   const now = site().createdAt
   const targetId = SyncTargetId('mysql')
   const app = {
     id: ArticleId('game'), siteId: site().id, taskId: null, runId: null, sourceUrl: 'https://games.example/game', title: 'Game',
-    fields: { content: 'Game', downloadUrl: 'https://imtt.dd.qq.com/game.apk' },
+    fields: { apptitle: '黄梅迷app', content: 'Game', downloadUrl: 'https://imtt.dd.qq.com/game.apk' },
     rewriteStatus: 'done' as const, rewrittenContent: 'Rewritten', rewritePrompt: '', createdAt: now,
   }
   await repository.saveArticle(app)
@@ -204,7 +204,9 @@ it.each(['disabled', 'new', 'existing', 'ftp-failure', 'missing'] as const)('syn
   }
   await repository.saveResource({ ...resource, id: ResourceId('wrong-apk'), sourceUrl: 'https://other.example/game.apk' })
   if (mode !== 'missing') await repository.saveResource(resource)
-  await repository.saveSyncTarget({ id: targetId, name: 'Fixture', host: 'localhost', port: 3306, database: 'fixture', username: '', password: '', createdAt: now, updatedAt: now })
+  const prefixed = mode.startsWith('prefix-')
+  const existing = mode === 'existing' || mode === 'prefix-existing'
+  await repository.saveSyncTarget({ apkDownloadPrefix: prefixed ? 'https://example.com/download/common/' : undefined, id: targetId, name: 'Fixture', host: 'localhost', port: 3306, database: 'fixture', username: '', password: '', createdAt: now, updatedAt: now })
   await repository.saveFieldMapping({ id: FieldMappingId('main'), table: 'v9_download_cg', targetId, fields: { title: 'title' }, createdAt: now, updatedAt: now })
   await repository.saveFieldMapping({ id: FieldMappingId('data'), table: 'v9_download_cg_data', targetId, fields: { downfiles: 'resource:apk', original: 'fields.downloadUrl' }, createdAt: now, updatedAt: now })
   const destination = apkDestinationSchema.parse({ ftpId: '56ac31dd-e841-480d-a7c8-f3de80dd6f6a', root: '/uploads', directory: ['android'] })
@@ -215,22 +217,23 @@ it.each(['disabled', 'new', 'existing', 'ftp-failure', 'missing'] as const)('syn
   })
   expect(siteCrawlerDomainSpec.tables.sync_tasks.valueSchema.parse(task)).toEqual(task)
   await repository.saveSyncTask(task)
-  const remote = '/uploads/android/file.apk'
+  const remote = '/uploads/android/game.apk'
+  const mapped = prefixed ? JSON.stringify({ 0: { fileurl: 'https://example.com/download/common/game.apk', filename: '黄梅迷app' } }) : remote
   const upload = vi.fn(async () => { if (mode === 'ftp-failure') throw new Error('FTP 550'); return remote })
   const execute = vi.fn(async (_sql: string, _values: readonly (string | number)[]) => [{ insertId: 8, affectedRows: 1 }])
   connectMysql.mockResolvedValueOnce({
-    query: async (sql: string) => [sql.includes('v9_category') ? [{ catid: 7 }] : mode === 'existing' ? [{ id: 8 }] : []],
+    query: async (sql: string) => [sql.includes('v9_category') ? [{ catid: 7 }] : existing ? [{ id: 8 }] : []],
     execute, beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, end: async () => {},
   })
   await new MysqlSyncService(repository, upload).executeTask(task)
   const failure = mode === 'ftp-failure' || mode === 'missing'
   expect(repository.syncTask(task.id)?.status).toBe(failure ? 'failed' : 'completed')
   if (mode === 'disabled' || mode === 'missing') expect(upload).not.toHaveBeenCalled()
-  else expect(upload).toHaveBeenCalledWith(destination, resource)
+  else expect(upload).toHaveBeenCalledWith(destination, resource, prefixed)
   if (failure) expect(execute).not.toHaveBeenCalled()
-  else if (mode === 'existing') {
-    expect(execute.mock.calls).toEqual([['UPDATE `v9_download_cg_data` SET `downfiles` = ? WHERE id = ?', [remote, 8]]])
-  } else expect(execute.mock.calls[1]?.[1]).toEqual([mode === 'disabled' ? resource.relativePath : remote, app.fields.downloadUrl])
+  else if (existing) {
+    expect(execute.mock.calls).toEqual([['UPDATE `v9_download_cg_data` SET `downfiles` = ? WHERE id = ?', [mapped, 8]]])
+  } else expect(execute.mock.calls[1]?.[1]).toEqual([mode === 'disabled' ? resource.relativePath : mapped, app.fields.downloadUrl])
   if (mode === 'new' || mode === 'existing') expect(repository.listSyncLogsPage(task.id, 1, 10).items[0]?.detail).toContain(remote)
 })
 

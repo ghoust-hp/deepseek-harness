@@ -28,6 +28,9 @@ function openTable<K extends string, V>(db: DatabaseSync, name: TableName, spec:
     names.push('hasMaxSizeMb')
   }
   db.exec(`CREATE TABLE IF NOT EXISTS ${table} (${definitions.join(', ')}) STRICT`)
+  if (name === 'sync_targets' && !db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table, 'apkDownloadPrefix')) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN apkDownloadPrefix TEXT`)
+  }
   const insert = db.prepare(`INSERT INTO ${table} (${names.map(n => '"' + n + '"').join(',')}) VALUES (${names.map(() => '?').join(',')})`)
   function write(value: unknown, key: string) {
     const record = scalar ? { [scalar]: value } : value

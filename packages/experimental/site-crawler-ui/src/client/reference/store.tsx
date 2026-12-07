@@ -12,7 +12,7 @@ export const WM_LABEL: Record<WmPos, string> = {
 
 export type Site = { id: string; revision: number; name: string; url: string; note: string; enabled: boolean; watermark?: string; watermarkName?: string; wmPos: WmPos; createdAt: string; updatedAt: string }
 
-export type DetailField = { key: string; label: string; selector: string; multiple: boolean }
+export type DetailField = { key: string; label: string; selector: string; multiple: boolean; attribute?: string; required?: boolean }
 export type ListSource = {
   type: 'api' | 'address' | 'click'
   url: string
@@ -229,10 +229,9 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
       if (saved.list.itemSelector === '__detail_rule__') return [{
         revision: rule.revision, id: rule.id, siteId: rule.siteId, type: 'detail' as const, name: rule.name,
         sampleUrl: saved.detail.sampleUrl, contentType: saved.detail.contentType,
-        fields: FIXED_DETAIL_FIELD_META.map(([key, label]) => {
-          const field = saved.detail.fields[key]
-          return { key, label, selector: field?.selector ?? key, multiple: field?.multiple ?? false }
-        }),
+        fields: Object.entries(saved.detail.fields).map(([key, field]) => ({
+          ...field, key, label: FIXED_DETAIL_FIELD_META.find(([name]) => name === key)?.[1] ?? key,
+        })),
         tested: revision.testedAt !== null, updatedAt: displayTime(rule.updatedAt), code: revision.pythonCode, extraction: saved.aiExtraction, manualPython: saved.pythonExtraction,
       }]
       return [{
@@ -318,7 +317,7 @@ function useStoreValue(crawler: SiteCrawlerRemoteClient, pickDirectory: () => Pr
     } : {
       version: SITE_CRAWLER_CONTRACT_VERSION, mode: 'http' as const,
       list: { urlTemplate: `${site.url}${site.url.includes('?') ? '&' : '?'}page={page}`, itemSelector: '__detail_rule__', link: { selector: 'a', required: true as const } },
-      detail: { sampleUrl: draft.sampleUrl, contentType: draft.contentType, fields: Object.fromEntries(draft.fields.map(field => [field.key, { selector: field.selector || field.key, multiple: field.multiple, required: field.key === 'title' }])), resources: [] },
+      detail: { sampleUrl: draft.sampleUrl, contentType: draft.contentType, fields: Object.fromEntries(draft.fields.map(field => [field.key, { selector: field.selector || field.key, multiple: field.multiple, attribute: field.attribute, required: field.required ?? (field.key === 'title') }])), resources: [] },
     }
     const revision: RuleRevisionRecord = { id: revisionId, ruleId: RuleId(draft.id), number: 1, rule: draft.manualPython ? { ...rule, pythonExtraction: true } : draft.extraction ? { ...rule, aiExtraction: draft.extraction } : rule, ...(draft.code ? { pythonCode: draft.code } : {}), testedAt: draft.tested ? timestamp : null, createdAt: timestamp }
     const base: RuleRecord = { id: RuleId(draft.id), siteId: SiteId(draft.siteId), revision: 0, name: draft.name, activeRevisionId: revisionId, createdAt: timestamp, updatedAt: timestamp }
@@ -625,84 +624,6 @@ def crawl_list(page: int = 1) -> list[dict]:
 if __name__ == "__main__":
     page = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     print(json.dumps(crawl_list(page), ensure_ascii=False, indent=2))
-`
-}
-
-export function genDetailPy(r: DetailDraft, siteName: string) {
-  return `# -*- coding: utf-8 -*-
-# 详情页采集规则 · ${siteName}
-import html as html_module
-import json
-import re
-import sys
-from urllib.parse import urljoin
-from urllib.request import Request, urlopen
-
-SAMPLE_URL = "${q(r.sampleUrl)}"
-HEADERS = {"User-Agent": "Mozilla/5.0 HarnessCrawler/1.0"}
-
-
-def clean(fragment: str) -> str:
-    text = re.sub(r"<[^>]+>", "", fragment)
-    return re.sub(r"\\s+", " ", html_module.unescape(text)).strip()
-
-
-def first(source: str, pattern: str) -> str:
-    match = re.search(pattern, source, re.I | re.S)
-    return clean(match.group(1)) if match else ""
-
-
-def fragment(source: str, pattern: str) -> str:
-    match = re.search(pattern, source, re.I | re.S)
-    return match.group(1).strip() if match else ""
-
-
-def info(source: str, label: str) -> str:
-    pattern = r"<li[^>]*>\\s*<em>\\s*" + re.escape(label) + r"[：:]?\\s*</em>(.*?)</li>"
-    return first(source, pattern)
-
-
-def crawl_detail(url: str) -> dict:
-    request = Request(url, headers=HEADERS)
-    with urlopen(request, timeout=20) as response:
-        source = response.read().decode(response.headers.get_content_charset() or "utf-8", errors="replace")
-        final_url = response.geturl()
-    seo_title = first(source, r"<title[^>]*>(.*?)</title>")
-    seo_title = re.sub(r"\\s*-\\s*3322软件站\\s*$", "", seo_title)
-    keyword_match = re.search(r"<meta[^>]+name=[\\\"']keywords[\\\"'][^>]+content=[\\\"']([^\\\"']*)", source, re.I)
-    thumb = first(source, r"class=[\\\"'][^\\\"']*mobdet_pic[^\\\"']*[\\\"'][^>]*>.*?<img[^>]+src=[\\\"']([^\\\"']+)")
-    photos = []
-    gallery = re.search(r"id=[\\\"']snapShotWrap[\\\"'](.*?)(?:</div>\\s*</div>\\s*</div>)", source, re.I | re.S)
-    if gallery:
-        for image in re.findall(r"<img[^>]+(?:src|data-src)=[\\\"']([^\\\"']+)", gallery.group(1), re.I):
-            absolute = urljoin(final_url, image)
-            if absolute not in photos:
-                photos.append(absolute)
-    raw_size = info(source, "大小")
-    size_match = re.match(r"^([\\d.]+)\\s*([a-z]+)$", raw_size, re.I)
-    return {
-        "title": seo_title,
-        "seokeyword": clean(keyword_match.group(1)) if keyword_match else "",
-        "apptitle": first(source, r"class=[\\\"'][^\\\"']*mob_del_name[^\\\"']*[\\\"'][^>]*>.*?<h1[^>]*>(.*?)</h1>"),
-        "thumb": urljoin(final_url, thumb) if thumb else "",
-        "keywords": "",
-        "apkname": "",
-        "apkpgname": info(source, "包名"),
-        "md5value": info(source, "MD5"),
-        "product": info(source, "厂商"),
-        "version": info(source, "版本"),
-        "filesize": size_match.group(1) if size_match else raw_size,
-        "byteType": size_match.group(2).upper() if size_match else "",
-        "bah": info(source, "备案号"),
-        "catType": info(source, "类别"),
-        "photos": ",".join(photos),
-        "content": fragment(source, r'''id=["']xqjs["'].*?class=["'][^"']*des[^"']*["'][^>]*>(.*?)(?=<div[^>]+class=["'][^"']*comm_itembox)'''),
-    }
-
-
-if __name__ == "__main__":
-    target = sys.argv[1] if len(sys.argv) > 1 else SAMPLE_URL
-    print(json.dumps(crawl_detail(target), ensure_ascii=False, indent=2))
 `
 }
 

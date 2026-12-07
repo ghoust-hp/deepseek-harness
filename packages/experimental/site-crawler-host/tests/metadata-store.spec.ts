@@ -30,7 +30,7 @@ it('retains omitted, disabled and configured limits across migration, updates an
     const reopened = openMetadataTables(db)
     expect(reopened.tasks.get(configured.id)?.matchYyb).toBe(false)
     expect(reopened.requestRates.get('requests_per_minute')).toBe(30)
-    expect(db.prepare("SELECT version FROM units WHERE name='site_crawler'").get()?.version).toBe(4)
+    expect(db.prepare("SELECT version FROM units WHERE name='site_crawler'").get()?.version).toBe(5)
     expect(db.prepare('SELECT maxSizeMb FROM u_site_crawler_tasks WHERE id=?').get('limited')?.maxSizeMb).toBe(1.5)
   } finally { db.close() }
 })

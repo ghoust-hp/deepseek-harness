@@ -143,7 +143,12 @@ export default function Rewrite({ t }: PropsLocale<'siteCrawler'>) {
     setRewriteSource(Object.fromEntries(targets.map(article => [article.id, article])))
     setRewriteIds(targets.map(article => article.id))
     setRewriteError('')
-    setRewritePrompts({ software: '', game: '' })
+    const defaults = { software: '', game: '' }
+    for (const article of targets) {
+      const type = articleType(article)
+      if (type) defaults[type] = prompts.find(prompt => prompt.type === type && prompt.isDefault)?.id ?? ''
+    }
+    setRewritePrompts(defaults)
   }
   const requestRewrite = (ids: string[]) => {
     const available = new Map(items.map(article => [article.id, article]))

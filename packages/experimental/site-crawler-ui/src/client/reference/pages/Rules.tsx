@@ -12,11 +12,12 @@ import { PythonEditor } from '../PythonEditor.tsx'
 import { SiteId, type AiExtraction, type AiRuleRequest } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { DestructiveDialog, Card, Pagination, Badge, Button, Field, FilterBar, FilterField, Input, Select, Textarea, Th, Td, Empty, Modal, cx } from '../ui.tsx'
 import {
-  useStore, now, genListPy, genDetailPy, DEFAULT_DETAIL_FIELDS, FIXED_DETAIL_FIELD_META,
+  useStore, now, genListPy, DEFAULT_DETAIL_FIELDS, FIXED_DETAIL_FIELD_META,
   type Rule, type ListRule, type DetailRule, type DetailField,
 } from '../store.tsx'
 
 import { useManagementPage } from '../useManagementPage.ts'
+import { genDetailPy } from '../detail-python.ts'
 import { SiteListLayout } from '../SiteListLayout.tsx'
 
 type Step = 'list' | 'detail'
@@ -132,12 +133,12 @@ function Generator({ init, onSaved, t }: PropsLocale<'siteCrawler'> & { init: In
     const lr = editing?.type === 'list' ? editing as ListRule : undefined
     const dr = editing?.type === 'detail' ? editing as DetailRule : undefined
     setLf(lr ? { id: lr.id, name: lr.name, source: structuredClone(lr.source) } : { id: editing?.id, name: `${s.name} 列表`, source: emptySource() })
-    setDf(dr ? { id: dr.id, name: dr.name, sampleUrl: dr.sampleUrl, contentType: dr.contentType, fields: DEFAULT_DETAIL_FIELDS.map(f => ({ ...f })) } : { id: editing?.id, name: `${s.name} 详情`, sampleUrl: '', fields: DEFAULT_DETAIL_FIELDS.map(f => ({ ...f })) })
+    setDf(dr ? { id: dr.id, name: dr.name, sampleUrl: dr.sampleUrl, contentType: dr.contentType, fields: structuredClone(dr.fields) } : { id: editing?.id, name: `${s.name} 详情`, sampleUrl: '', fields: DEFAULT_DETAIL_FIELDS.map(f => ({ ...f })) })
     setSt({ list: { ...freshStep(), code: lr?.code ?? null, manualPython: lr?.manualPython, extraction: lr?.extraction, verifiedInput: lr?.extraction ? JSON.stringify(listAiDraft(lr.source)) : undefined, run: lr?.tested && !lr.extraction ? { status: 'ok', input: JSON.stringify(listAiDraft(lr.source)), lines: ['上次测试通过'] } : { status: 'idle', lines: [] } }, detail: { ...freshStep(), code: dr?.code ?? null, manualPython: dr?.manualPython, extraction: dr?.extraction, verifiedInput: dr?.extraction ? JSON.stringify({ kind: 'detail', url: dr.sampleUrl.trim(), contentType: dr.contentType }) : undefined, run: dr?.tested && !dr.extraction ? { status: 'ok', input: JSON.stringify({ kind: 'detail', url: dr.sampleUrl.trim(), contentType: dr.contentType }), lines: ['上次测试通过'] } : { status: 'idle', lines: [] } } })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [siteId, init?.ruleId])
 
-  const genCode = useMemo(() => (step === 'list' ? genListPy(lf, site?.name ?? '', site?.url ?? '') : genDetailPy(df, site?.name ?? '')), [step, lf, df, site])
+  const genCode = useMemo(() => (step === 'list' ? genListPy(lf, site?.name ?? '', site?.url ?? '') : genDetailPy(df)), [step, lf, df, site])
   const cur = st[step]
   const code = cur.code ?? ''
 
@@ -177,7 +178,7 @@ function Generator({ init, onSaved, t }: PropsLocale<'siteCrawler'> & { init: In
     const s = step
     const c = code
     const arg = s === 'list' ? '1' : df.sampleUrl
-    const usesSamples = cur.manualPython || cur.extraction
+    const usesSamples = cur.manualPython || cur.extraction || (s === 'detail' && c === genCode)
     const command = usesSamples ? '$ python3 · 样本测试' : `$ python3 - ${arg}`
     patch(s, { panel: 'run', run: { status: 'running', lines: [command] } })
     const result = await runPythonRule(c, s, arg, usesSamples ? { siteId: SiteId(siteId), draft } : undefined)

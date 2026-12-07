@@ -1,5 +1,6 @@
 /** MySQL 5.7 target inspection and bounded article synchronization. */
 import { randomUUID } from 'node:crypto'
+import { win32 } from 'node:path'
 import mysql, { type ConnectionOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise'
 import { canSynchronizeArticle, SyncLogId, SyncRunId, type ArticleRecord, type FieldMappingRecord, type MysqlCategory, type MysqlColumn, type SiteCrawlerFtp, type SyncResult, type SyncTargetId, type SyncTargetRecord, type SyncTaskRecord } from '@deepseek-ai/dsh-experimental-site-crawler-contract'
 import { RepositoryError } from './errors.ts'
@@ -107,7 +108,7 @@ export class MysqlSyncService {
         try {
           let contentId = 0
           for (const mapping of mappings) {
-            const result = await this.insert(connection, mapping, article, contentId, 0, target.imageOrigin)
+            const result = await this.insert(connection, mapping, article, contentId, 0, target)
             if (mapping.table === 'v9_download_cg') contentId = result.insertId
           }
           await connection.commit()
@@ -161,7 +162,7 @@ export class MysqlSyncService {
       const missingCategoryId = categoryIds.find(id => !availableCategoryIds.has(id))
       if (missingCategoryId !== undefined) throw new RepositoryError('missing-record', `Target category ${String(missingCategoryId)} no longer exists`)
       await this.repository.updateSyncTask(task.id, current => ({ ...current, total: articles.length, updatedAt: new Date().toISOString() }))
-      for (const article of articles) await this.syncOne(connection, task, mappings, article, target.imageOrigin)
+      for (const article of articles) await this.syncOne(connection, task, mappings, article, target)
       const current = this.repository.syncTask(task.id)!
       const status = current.failed === 0 ? 'completed' : current.succeeded === 0 ? 'failed' : 'partial'
       await this.repository.updateSyncTask(task.id, latest => ({ ...latest, status, finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }))
@@ -178,7 +179,7 @@ export class MysqlSyncService {
     await this.repository.updateSyncTask(task.id, current => ({ ...current, status: 'failed', detail, finishedAt: now, updatedAt: now }))
   }
 
-  private async syncOne(connection: mysql.Connection, task: SyncTaskRecord, mappings: readonly FieldMappingRecord[], article: ArticleRecord, imageOrigin: string | undefined): Promise<void> {
+  private async syncOne(connection: mysql.Connection, task: SyncTaskRecord, mappings: readonly FieldMappingRecord[], article: ArticleRecord, target: SyncTargetRecord): Promise<void> {
     let status: 'succeeded' | 'failed' | 'skipped' = 'succeeded'
     let detail = ''
     let contentId: number | null = null
@@ -189,7 +190,7 @@ export class MysqlSyncService {
       if (task.apkDestination) {
         const resource = this.repository.articleApk(article)
         if (!resource) throw new Error('该软件没有已下载的 APK，请先完成 APK 采集')
-        remoteApk = await this.uploadApk(task.apkDestination, resource)
+        remoteApk = await this.uploadApk(task.apkDestination, resource, !!target.apkDownloadPrefix)
         detail = `FTP · ${remoteApk}`
       }
       await connection.beginTransaction()
@@ -198,12 +199,12 @@ export class MysqlSyncService {
       )
       if (!existing.length) {
         for (const mapping of mappings) {
-          const result = await this.insert(connection, mapping, article, contentId ?? 0, categoryId, imageOrigin, remoteApk)
+          const result = await this.insert(connection, mapping, article, contentId ?? 0, categoryId, target, remoteApk)
           if (mapping.table === 'v9_download_cg') contentId = result.insertId
         }
       } else if (remoteApk !== undefined) {
         contentId = Number(existing[0]!.id)
-        await this.updateApkPath(connection, mappings, contentId, remoteApk)
+        await this.updateApkPath(connection, mappings, contentId, this.apkValue(article, target, remoteApk))
       } else {
         status = 'skipped'
         detail = 'Target database already contains this source URL'
@@ -243,6 +244,15 @@ export class MysqlSyncService {
     return target
   }
 
+  private apkValue(article: ArticleRecord, target: SyncTargetRecord, remotePath?: string): string {
+    const path = remotePath ?? this.repository.articleApk(article)?.relativePath
+    if (!path) return ''
+    if (!target.apkDownloadPrefix) return path
+    const name = win32.basename(path)
+    const fileurl = target.apkDownloadPrefix.replace(/\/+$/u, '') + '/' + encodeURIComponent(name)
+    return JSON.stringify({ 0: { fileurl, filename: basicArticleValue(article, 'fields.apptitle') } })
+  }
+
   private articleValue(article: ArticleRecord, source: string, contentId: number, imageOrigin: string | undefined): string | number {
     if (source === 'parent:id') return contentId
     const bodySource = source === 'content:255' ? 'fields.content' : source
@@ -250,7 +260,6 @@ export class MysqlSyncService {
       const body = publishArticleImages(basicArticleValue(article, bodySource), article, this.repository.resourcesForArticles([article]), imageOrigin)
       return source === 'content:255' ? body.slice(0, 255) : body
     }
-    if (source === 'resource:apk') return this.repository.articleApk(article)?.relativePath ?? ''
     if (source !== 'resource:thumb' && source !== 'resource:photos-json' && !(source === 'fields.thumb' && imageOrigin)) {
       return basicArticleValue(article, source)
     }
@@ -269,14 +278,14 @@ export class MysqlSyncService {
     return basicArticleValue(article, source)
   }
 
-  private async insert(connection: mysql.Connection, mapping: FieldMappingRecord, article: ArticleRecord, contentId: number, categoryId: number, imageOrigin: string | undefined, remoteApk?: string): Promise<ResultSetHeader> {
+  private async insert(connection: mysql.Connection, mapping: FieldMappingRecord, article: ArticleRecord, contentId: number, categoryId: number, target: SyncTargetRecord, remoteApk?: string): Promise<ResultSetHeader> {
     const entries = Object.entries(mapping.fields)
     if (!entries.length) throw new RepositoryError('invalid-transition', `Mapping for ${mapping.table} has no fields`)
     const columns = entries.map(([column]) => mysql.escapeId(column)).join(', ')
     const placeholders = entries.map(() => '?').join(', ')
     const values = entries.map(([column, source]) => mapping.table === 'v9_download_cg' && column === 'catid'
       ? categoryId
-      : source === 'resource:apk' && remoteApk ? remoteApk : this.articleValue(article, source, contentId, imageOrigin))
+      : source === 'resource:apk' ? this.apkValue(article, target, remoteApk) : this.articleValue(article, source, contentId, target.imageOrigin))
     const [result] = await connection.execute<ResultSetHeader>(`INSERT INTO ${mysql.escapeId(mapping.table)} (${columns}) VALUES (${placeholders})`, values)
     return result
   }

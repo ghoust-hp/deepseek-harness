@@ -88,6 +88,7 @@ export const metadataColumns = {
     { name: 'database', kind: 'text' },
     { name: 'username', kind: 'text' },
     { name: 'password', kind: 'text' },
+    { name: 'apkDownloadPrefix', kind: 'text', optional: true },
     { name: 'imageOrigin', kind: 'text', optional: true },
     { name: 'createdAt', kind: 'text' },
     { name: 'updatedAt', kind: 'text' },

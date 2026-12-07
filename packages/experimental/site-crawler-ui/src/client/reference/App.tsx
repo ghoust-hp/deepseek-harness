@@ -33,7 +33,7 @@ const META: Record<PageId, { label: string; title: string; desc: string; tabs?: 
   rewrite: { label: 'AI 仿写', title: 'AI 仿写', desc: '对采集到的详情内容进行仿写' },
   sources: { label: '数据源配置', title: '数据源配置', desc: '维护目标数据库连接与字段映射' },
   sync: { label: '数据同步', title: '数据同步', desc: '创建同步任务并查看执行结果' },
-  settings: { label: '设置', title: '系统设置', desc: '管理提示词、代理 IP 和采集数据', tabs: ['仿写提示词', '代理 IP', '系统配置'] },
+  settings: { label: '设置', title: '系统设置', desc: '管理提示词、代理 IP 和采集数据' },
 }
 export default function App({ crawler, pickDirectory, t }: PropsLocale<'siteCrawler'> & { readonly crawler: SiteCrawlerRemoteClient; readonly pickDirectory: () => Promise<string | null> }) {
   return (
@@ -48,7 +48,7 @@ function Shell({ crawler, t }: PropsLocale<'siteCrawler'> & { crawler: SiteCrawl
   const page = useCrawlerPage()
   const [tab, setTab] = useState(0)
   const cur = META[page]
-  const tabs = page === 'settings' ? [...(cur.tabs ?? []), t('ftpTab')] : cur.tabs
+  const tabs = page === 'settings' ? [t('systemTab'), t('promptsTab'), t('ftpTab'), t('proxyTab')] : cur.tabs
   const go = (id: PageId, t = 0) => {
     selectCrawlerPage(id)
     setTab(t)
@@ -86,7 +86,7 @@ function Shell({ crawler, t }: PropsLocale<'siteCrawler'> & { crawler: SiteCrawl
             {page === 'sources' && <Sync t={t} />}
             {page === 'sync' && <SyncTasks t={t} crawler={crawler} />}
             {page === 'query' && <DataQuery t={t} />}
-            {page === 'settings' && (tab === 3 ? <FtpSettings crawler={crawler} t={t} /> : <Settings tab={tab} t={t} />)}
+            {page === 'settings' && (tab === 2 ? <FtpSettings crawler={crawler} t={t} /> : <Settings tab={tab} t={t} />)}
           </div>
         </div>
 

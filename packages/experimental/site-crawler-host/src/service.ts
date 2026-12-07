@@ -100,7 +100,7 @@ export class SiteCrawlerService implements SiteCrawlerHost {
     private readonly ruleBuildTimeoutSeconds = 60,
     private readonly getFtp: () => SiteCrawlerFtp = () => { throw new Error('FTP 服务未配置') },
   ) {
-    this.mysqlSync = new MysqlSyncService(repository, (destination, resource) => this.getFtp().uploadApk(destination, resource))
+    this.mysqlSync = new MysqlSyncService(repository, (destination, resource, preserveFilename) => this.getFtp().uploadApk(destination, resource, preserveFilename))
     this.engine.setDetailConcurrency(repository.getSystemSettings().detailConcurrency || this.automaticConcurrency.detail)
   }
 

@@ -1,4 +1,5 @@
 export const zh = {
+  systemTab: '系统配置', promptsTab: '仿写提示词', proxyTab: '代理设置', defaultPrompt: '默认', setDefaultPrompt: '设为默认',
   ftpQueryPlaceholder: '名称、主机、用户名或目录', ftpNoMatches: '没有符合条件的 FTP 配置',
   ftpTab: 'FTP 配置',
   ftpAdd: '新增 FTP',
@@ -62,7 +63,7 @@ export const zh = {
   taskSizeFilter: '大小过滤', taskSizeLimit: '大小上限（MB）', taskInvalidSize: '请输入大于 0 的上限',
   taskSizeHint: '采集大小不超过上限的软件，跳过大小未知的条目',
   taskMatchYyb: '匹配应用宝数据', taskMatchYybHint: '按 APK 包名匹配，只保留有应用宝下载地址的软件',
-  apkSync: '同步 APK', apkFtp: 'FTP 服务器', apkChooseFtp: '请选择 FTP 服务器', apkDirectory: '目标目录', apkChooseDirectory: '选择 FTP 目录', apkUseDirectory: '使用当前目录', apkNoFtp: '请先在设置中添加 FTP 服务器', localSoftwarePath: '本地软件地址', openApkDirectory: '打开所在文件夹', apkLocalPath: '本地 APK 路径', apkMapping: 'APK 路径', apkMappingHint: '开启 APK 同步时使用 FTP 文件路径，其他任务使用本地相对路径',
+  apkPrefix: 'APK 下载地址前缀', apkSync: '同步 APK', apkFtp: 'FTP 服务器', apkChooseFtp: '请选择 FTP 服务器', apkDirectory: '目标目录', apkChooseDirectory: '选择 FTP 目录', apkUseDirectory: '使用当前目录', apkNoFtp: '请先在设置中添加 FTP 服务器', localSoftwarePath: '本地软件地址', openApkDirectory: '打开所在文件夹', apkLocalPath: '本地 APK 路径', apkMapping: 'APK 路径', apkMappingHint: '配置下载前缀后写入包含下载地址和 APP 名称的 JSON',
   articleFiltered: '已过滤', apkStatus: 'APK 下载状态', apkDone: '已下载', apkFailed: '下载失败', apkNone: '未下载', softwareDownloadTimeout: '软件下载超时时间', softwareDownloadTimeoutHint: '每个 APK 或 XAPK 下载的总等待时间，默认 300 秒，填 0 关闭下载总超时。保存后对新启动的任务生效。', downloadUrl: '软件下载地址', taskSkipped: '跳过 {count} 条',
   storageQueryKind: '资源类型', storageQueryAllKinds: '全部类型', storageQueryImage: '图片', storageQueryApk: 'APK',
   storageQueryPlaceholder: '文件名、路径或来源网址',
@@ -88,6 +89,7 @@ export const zh = {
 } as const
 
 export const en: Record<keyof typeof zh, string> = {
+  systemTab: 'System settings', promptsTab: 'Rewrite prompts', proxyTab: 'Proxy settings', defaultPrompt: 'Default', setDefaultPrompt: 'Set as default',
   ftpQueryPlaceholder: 'Name, host, username, or directory', ftpNoMatches: 'No matching FTP connections.',
   ftpTab: 'FTP settings',
   ftpAdd: 'Add FTP connection',
@@ -152,7 +154,7 @@ export const en: Record<keyof typeof zh, string> = {
   taskChangesSaved: 'Task settings saved', taskSizeFilter: 'Filter by size', taskSizeLimit: 'Maximum size (MB)',
   taskInvalidSize: 'Enter a limit greater than zero', taskSizeHint: 'Collect software up to the limit and skip entries with an unknown size.',
   taskMatchYyb: 'Match YingYongBao apps', taskMatchYybHint: 'Keep only apps with a matching Android package and a YingYongBao download URL.',
-  apkSync: 'Sync APK', apkFtp: 'FTP server', apkChooseFtp: 'Select an FTP server', apkDirectory: 'Destination folder', apkChooseDirectory: 'Select FTP folder', apkUseDirectory: 'Use this folder', apkNoFtp: 'Add an FTP server in Settings first', localSoftwarePath: 'Local software path', openApkDirectory: 'Open containing folder', apkLocalPath: 'Local APK path', apkMapping: 'APK path', apkMappingHint: 'Uses the FTP file path for APK transfers and the local relative path for other tasks',
+  apkPrefix: 'APK download URL prefix', apkSync: 'Sync APK', apkFtp: 'FTP server', apkChooseFtp: 'Select an FTP server', apkDirectory: 'Destination folder', apkChooseDirectory: 'Select FTP folder', apkUseDirectory: 'Use this folder', apkNoFtp: 'Add an FTP server in Settings first', localSoftwarePath: 'Local software path', openApkDirectory: 'Open containing folder', apkLocalPath: 'Local APK path', apkMapping: 'APK path', apkMappingHint: 'With a download prefix, writes JSON containing the download URL and app name',
   articleFiltered: 'Filtered', apkStatus: 'APK download status', apkDone: 'Downloaded', apkFailed: 'Download failed', apkNone: 'Not downloaded', softwareDownloadTimeout: 'Software download timeout', softwareDownloadTimeoutHint: 'Total time per APK or XAPK download. Defaults to 300 seconds. Enter 0 to disable the download deadline for newly started tasks.', downloadUrl: 'Software download URL', taskSkipped: '{count} skipped',
   taskListStatus: 'Task status',
   storageQueryKind: 'Resource type', storageQueryAllKinds: 'All types', storageQueryImage: 'Images', storageQueryApk: 'APK',
