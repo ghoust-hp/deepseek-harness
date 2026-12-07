@@ -121,6 +121,10 @@ Before pushing, follow [dsh-pre-push-checks](.agents/skills/dsh-pre-push-checks/
 - Develop with `build:artifacts`; before claiming completion, run `build:check` after the latest `build:artifacts`, or `build` ([layout](docs/development.md#typescript-project-layout)).
 - **Web browser automation and GIF recording:** launch with `pnpm dsh web --patch apps/web/tests/pin-browse-picker.overlay.yml` to use the [in-page directory picker](apps/web/tests/pin-browse-picker.overlay.yml); omit this override only when testing native picker behavior explicitly.
 
+## 本仓库的 Git 工作方式
+
+本仓库日常开发直接在本地 `master` 分支修改和提交，不新建 `codex/*` 分支。提交说明的标题和正文均使用中文。需要推送时，直接推送到 `origin/master`。本约定优先于下文关于 PR 和开发分支的通用流程。
+
 ## 采集器配置提交
 
 每次提交前，从当前采集器 SQLite 库执行 `python3 scripts/export-site-crawler-config.py > config/site-crawler/config.sql`（自定义库路径作为第一个参数传入），核对差异并随代码提交配置变更。导出范围包括站点、规则和历史版本、目标数据库及字段映射、采集参数、请求频率、系统设置和仿写提示词。新增配置表或配置字段时同步更新导出清单。快照仅用于导入已初始化的空配置表，目标库密码须在部署环境填写。
